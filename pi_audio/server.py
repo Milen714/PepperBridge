@@ -15,29 +15,46 @@ log = logging.getLogger("pi-audio")
 
 BIND_HOST = os.environ.get("AUDIO_BIND_HOST", "0.0.0.0")
 PORT = int(os.environ.get("AUDIO_PORT", "50005"))
+AUDIO_INPUT = os.environ.get("AUDIO_INPUT", "i2s").strip().lower()
 DEVICE_OVERRIDE = os.environ.get("AUDIO_DEVICE", "").strip()
 SAMPLE_RATE = int(os.environ.get("SAMPLE_RATE", "16000"))
 CHUNK_SAMPLES = int(os.environ.get("CHUNK_SAMPLES", "512"))
-MIC_GAIN = float(os.environ.get("MIC_GAIN", "2.0"))
-SKIP_INITIAL_CHUNKS = int(os.environ.get("SKIP_INITIAL_CHUNKS", "3"))
+
+IS_USB = AUDIO_INPUT in ("webcam", "usb", "c270")
+
+_raw_gain = os.environ.get("MIC_GAIN", "").strip()
+MIC_GAIN = float(_raw_gain) if _raw_gain else (1.0 if IS_USB else 2.0)
+
+_raw_skip = os.environ.get("SKIP_INITIAL_CHUNKS", "").strip()
+SKIP_INITIAL_CHUNKS = int(_raw_skip) if _raw_skip else (0 if IS_USB else 3)
 
 
-def detect_i2s_device():
+def detect_device():
     if DEVICE_OVERRIDE:
         return DEVICE_OVERRIDE
+
+    keywords = (
+        ("webcam", "c270", "usb audio", "usb")
+        if IS_USB
+        else ("adau7002", "googlevoi", "i2s")
+    )
+    fallback = "plughw:3,0" if IS_USB else "plughw:2,0"
+
     try:
         output = subprocess.check_output(
             ["arecord", "-l"], stderr=subprocess.STDOUT, text=True
         )
         for line in output.splitlines():
             lower = line.lower()
-            if any(k in lower for k in ("adau7002", "googlevoi", "i2s", "mic")):
+            if any(k in lower for k in keywords):
                 match = re.search(r"card\s+(\d+):", lower)
                 if match:
                     return f"plughw:{match.group(1)},0"
     except Exception as exc:
-        log.warning("arecord -l failed (%s); falling back to plughw:2,0", exc)
-    return "plughw:2,0"
+        log.warning("arecord -l failed (%s); falling back to %s", exc, fallback)
+
+    log.warning("No %s capture card matched; falling back to %s", AUDIO_INPUT, fallback)
+    return fallback
 
 
 def read_exact(stream, num_bytes):
@@ -52,65 +69,99 @@ def read_exact(stream, num_bytes):
     return b"".join(chunks)
 
 
-def stream_to_client(conn, addr, device):
+def _stream_usb(proc, conn):
+    raw_bytes_per_chunk = CHUNK_SAMPLES * 2  # 1 channel * 2 bytes (S16_LE)
+    fmt = f"<{CHUNK_SAMPLES}h"
+    chunks_seen = 0
+
+    while True:
+        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
+        if len(raw_bytes) < raw_bytes_per_chunk:
+            log.warning("arecord stream ended early (rc=%s)", proc.poll())
+            break
+
+        chunks_seen += 1
+        if chunks_seen <= SKIP_INITIAL_CHUNKS:
+            continue
+
+        if MIC_GAIN == 1.0:
+            conn.sendall(raw_bytes)
+            continue
+
+        samples = struct.unpack(fmt, raw_bytes)
+        scaled = [
+            max(-32768, min(32767, int(s * MIC_GAIN)))
+            for s in samples
+        ]
+        conn.sendall(struct.pack(fmt, *scaled))
+
+
+def _stream_i2s(proc, conn):
     raw_bytes_per_chunk = CHUNK_SAMPLES * 8  # 2 channels * 4 bytes (S32_LE)
     unpack_fmt = f"<{CHUNK_SAMPLES * 2}i"
     pack_fmt = f"<{CHUNK_SAMPLES}h"
-
-    cmd = [
-        "arecord",
-        "-D", device,
-        "-f", "S32_LE",
-        "-r", str(SAMPLE_RATE),
-        "-c", "2",
-        "-t", "raw",
-        "-q",
-    ]
-
-    log.info("Client %s connected; starting capture on %s", addr, device)
-    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    conn.settimeout(5.0)
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        bufsize=raw_bytes_per_chunk,
-    )
 
     prev_raw = 0.0
     prev_filtered = 0.0
     chunks_seen = 0
 
+    while True:
+        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
+        if len(raw_bytes) < raw_bytes_per_chunk:
+            log.warning("arecord stream ended early (rc=%s)", proc.poll())
+            break
+
+        raw_samples = struct.unpack(unpack_fmt, raw_bytes)
+        pcm_samples = []
+
+        # Left channel only (even indices) to discard the unused Right slot
+        for raw_val in raw_samples[0::2]:
+            sample = raw_val / 65536.0
+            filtered = sample - prev_raw + 0.995 * prev_filtered
+            prev_raw = sample
+            prev_filtered = filtered
+
+            amplified = int(filtered * MIC_GAIN)
+            if amplified > 32767:
+                amplified = 32767
+            elif amplified < -32768:
+                amplified = -32768
+            pcm_samples.append(amplified)
+
+        chunks_seen += 1
+        if chunks_seen <= SKIP_INITIAL_CHUNKS:
+            continue
+
+        conn.sendall(struct.pack(pack_fmt, *pcm_samples))
+
+
+def stream_to_client(conn, addr, device):
+    if IS_USB:
+        cmd = [
+            "arecord", "-D", device,
+            "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "1",
+            "-t", "raw", "-q",
+        ]
+        bufsize = CHUNK_SAMPLES * 2
+    else:
+        cmd = [
+            "arecord", "-D", device,
+            "-f", "S32_LE", "-r", str(SAMPLE_RATE), "-c", "2",
+            "-t", "raw", "-q",
+        ]
+        bufsize = CHUNK_SAMPLES * 8
+
+    log.info("Client %s connected; starting %s capture on %s", addr, AUDIO_INPUT, device)
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    conn.settimeout(5.0)
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=bufsize)
+
     try:
-        while True:
-            raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
-            if len(raw_bytes) < raw_bytes_per_chunk:
-                log.warning("arecord stream ended early (rc=%s)", proc.poll())
-                break
-
-            raw_samples = struct.unpack(unpack_fmt, raw_bytes)
-            pcm_samples = []
-
-            # Left channel only (even indices) to discard the unused Right slot
-            for raw_val in raw_samples[0::2]:
-                sample = raw_val / 65536.0
-                filtered = sample - prev_raw + 0.995 * prev_filtered
-                prev_raw = sample
-                prev_filtered = filtered
-
-                amplified = int(filtered * MIC_GAIN)
-                if amplified > 32767:
-                    amplified = 32767
-                elif amplified < -32768:
-                    amplified = -32768
-                pcm_samples.append(amplified)
-
-            # Drop the first ~100 ms so the adau7002 startup pop isn't streamed
-            chunks_seen += 1
-            if chunks_seen <= SKIP_INITIAL_CHUNKS:
-                continue
-
-            conn.sendall(struct.pack(pack_fmt, *pcm_samples))
+        if IS_USB:
+            _stream_usb(proc, conn)
+        else:
+            _stream_i2s(proc, conn)
     except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError) as exc:
         log.info("Client %s disconnected (%s)", addr, exc)
     finally:
@@ -125,10 +176,10 @@ def stream_to_client(conn, addr, device):
 
 
 def main():
-    device = detect_i2s_device()
+    device = detect_device()
     log.info(
-        "Listening on %s:%d (device=%s, rate=%d Hz, gain=%.1f)",
-        BIND_HOST, PORT, device, SAMPLE_RATE, MIC_GAIN,
+        "Listening on %s:%d (mode=%s, device=%s, rate=%d Hz, gain=%.1f)",
+        BIND_HOST, PORT, AUDIO_INPUT, device, SAMPLE_RATE, MIC_GAIN,
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -145,8 +196,7 @@ def main():
     try:
         while True:
             conn, addr = srv.accept()
-            # Re-detect if card index was not overridden
-            active_device = detect_i2s_device()
+            active_device = detect_device()
             stream_to_client(conn, addr, active_device)
     except KeyboardInterrupt:
         pass

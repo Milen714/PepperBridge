@@ -18,10 +18,11 @@ services:
       - "./pi_audio/server.py:/app/server.py:ro"
     environment:
       AUDIO_PORT: ${AUDIO_PORT:-50005}
+      AUDIO_INPUT: ${AUDIO_INPUT:-i2s}
       AUDIO_DEVICE: ${AUDIO_DEVICE:-}
       SAMPLE_RATE: 16000
       CHUNK_SAMPLES: 512
-      MIC_GAIN: ${I2S_MIC_GAIN:-2.0}
+      MIC_GAIN: ${MIC_GAIN:-}
   pepper-bridge:
     platform: linux/amd64
     build: .

@@ -1,0 +1,113 @@
+"""Public Pepper-facing facade for NAOqi operations."""
+import logging
+import threading
+
+from pepper_animations import ANIMATIONS
+from pepper.capabilities.animation import AnimationCapability
+from pepper.capabilities.audio import AudioCapability
+from pepper.capabilities.awareness import AwarenessCapability
+from pepper.capabilities.leds import LedCapability
+from pepper.capabilities.presence import PresenceCapability
+from pepper.capabilities.speech import SpeechCapability
+from pepper.services import PepperServices
+
+log = logging.getLogger(__name__)
+
+
+class PepperController(object):
+    """Own NAOqi proxies and coordinate focused Pepper capabilities."""
+
+    ANIMATIONS = ANIMATIONS
+
+    def __init__(self, ip, port=9559, presence_source="pepper",
+                 radar_client=None, leds_enabled=None):
+        self.ip = ip
+        self.port = int(port)
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self.services = PepperServices(ip, self.port, leds_enabled)
+        self.presence = PresenceCapability(
+            source=presence_source,
+            memory=self.services.get("memory"),
+            radar_client=radar_client,
+        )
+        activity_lock = threading.Lock()
+        self.awareness = AwarenessCapability(self.services.get("awareness"))
+        self.leds = LedCapability(self.services.get("leds"))
+        self.audio = AudioCapability(
+            self.services.get("audio"), self.services.get("motion"),
+            self.services.get("tts"), self.leds, activity_lock
+        )
+        self.speech = SpeechCapability(
+            self.services.get("motion"), self.services.get("posture"),
+            self.services.get("tts"), self.services.get("animated_speech"),
+            self.services.get("speaking_movement"), self.awareness,
+            self.services.get("audio")
+        )
+        self.animation = AnimationCapability(
+            self.services.get("animation_player"), self.audio, activity_lock
+        )
+
+    def start_looking_at_user(self):
+        return self.awareness.start_looking_at_user()
+
+    def stop_looking_at_user(self):
+        return self.awareness.stop_looking_at_user()
+
+    def speak(self, text="Hello! Nice to meet you.", audio_buffer=None):
+        return self.speech.speak(text, audio_buffer)
+
+    def play_raw_audio_buffer(self, raw_bytes):
+        return self.speech.play_raw_audio_buffer(raw_bytes)
+
+    def open_tablet_webpage(self, url):
+        tablet = self.services.get("tablet")
+        if tablet is None:
+            raise RuntimeError("NAOqi service ALTabletService is unavailable")
+        return tablet.showWebview(url)
+
+    def is_person_present(self, max_distance=2.0):
+        return self.presence.is_person_present(max_distance)
+
+    def set_led_state(self, state):
+        return self.leds.set_state(state)
+
+    def start_audio_stream(self, sample_rate, channels, audio_format):
+        return self.audio.start_stream(sample_rate, channels, audio_format)
+
+    def write_audio(self, pcm_bytes):
+        return self.audio.write(pcm_bytes)
+
+    def finish_audio_stream(self):
+        return self.audio.finish_stream()
+
+    def stop_audio_stream(self):
+        return self.audio.stop_stream()
+
+    def execute_animation(self, action):
+        return self.animation.execute(action)
+
+    def execute_random_animation(self):
+        return self.animation.execute_random()
+
+    def test_animation_list(self):
+        return self.animation.test_all()
+
+    def stop(self):
+        return self.close()
+
+    def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        # Each component tolerates partially completed work and close is safe to repeat.
+        self.audio.close()
+        self.animation.close()
+        self.speech.close()
+        self.awareness.close()
+        self.leds.close()
+        try:
+            self.services.get("motion").rest()
+        except Exception:
+            log.exception("Failed to rest Pepper during shutdown")

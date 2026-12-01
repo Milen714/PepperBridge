@@ -1,72 +1,111 @@
 # Pepper Python Bridge
 
-The bridge runs under Python 2.7 because the NAOqi Python SDK uses Python 2.7.
-The Docker image extracts the NAOqi Linux x86_64 SDK archive and configures
-`PYTHONPATH`, `QI_SDK_PREFIX`, and `LD_LIBRARY_PATH` for it. The SDK archive is
-not stored in Git because of its size; download it separately from the [SoftBank
-Robotics Developer Center](https://doc.aldebaran.com/2-8/dev/community_software.html#retrieving-software).
-Place `pynaoqi-python2.7-2.8.7.4-linux64-20210819_141148.tar.gz` in the project
-root before building. It is ignored by Git but remains available to Docker.
+The Pepper-facing bridge runs under Python 2.7 because the NAOqi Python SDK
+uses Python 2.7. The supported SDK archive is NAOqi 2.8.7.4 for Linux x86_64.
+The Docker image sets `PYTHONPATH`, `QI_SDK_PREFIX`, and
+`LD_LIBRARY_PATH` for the extracted SDK.
+Pepper services continue to use remote `ALProxy` connections, created once in
+`PepperServices` and shared with the capabilities.
+
+The SDK archive is not stored in Git. Download
+`pynaoqi-python2.7-2.8.7.4-linux64-20210819_141148.tar.gz` from the
+[SoftBank Robotics Developer Center](https://doc.aldebaran.com/2-8/dev/community_software.html#retrieving-software)
+and place it in the repository root before building. The Docker build accepts
+`NAOQI_SDK_ARCHIVE` if you use a compatible archive with a different filename.
+Keep that SDK archive in the build context because the Dockerfile copies it
+during image creation. Local environment files and caches stay out of the image.
 
 ## Project layout
 
 ```text
 .
-|-- Dockerfile                 # Image build and SDK setup
-|-- compose.yaml               # Docker Compose service
-|-- docker/
-|   `-- entrypoint.sh          # Starts the bridge with Python 2.7
-|-- pepper_bridge.py           # TCP bridge entry point
-|-- pepper_controller.py       # Pepper/NAOqi control
-|-- esp32_client.py            # ESP32 microphone and mmWave radar client
-|-- bridge_protocol.py         # Shared wire protocol
-`-- .gitignore                 # Keeps the locally downloaded SDK out of Git
+|-- app.py                         # Configures and starts the bridge
+|-- pepper_bridge.py               # TCP server and command dispatcher
+|-- bridge_protocol.py             # Shared J/P/F frame protocol
+|-- esp32_client.py                # Separate ESP32 microphone and radar client
+|-- pepper_controller.py           # Backwards-compatible controller import
+|-- pepper/
+|   |-- controller.py              # Pepper facade, proxy ownership, lifecycle
+|   |-- services.py                # Central NAOqi ALProxy creation
+|   `-- capabilities/
+|       |-- audio.py               # Buffered and incremental PCM operations
+|       |-- animation.py           # Gesture validation and execution
+|       |-- speech.py              # Animated speech and raw PCM playback
+|       |-- leds.py                # Face LEDs and ear animation lifecycle
+|       |-- awareness.py           # User tracking lifecycle
+|       `-- presence.py            # Pepper or ESP32 presence source
+|-- pepper_animations.py           # Installed animation path catalog
+|-- ear_led_animator.py            # Ear LED worker using the shared ALLeds proxy
+|-- Dockerfile
+|-- compose.yaml
+`-- docker/
+    |-- entrypoint.sh
+    `-- extract_sdk.py
 ```
 
-## Build
+`bridgewithstream.py` is an older, inactive bridge implementation. The active
+application is `app.py`, which starts `pepper_bridge.py`.
 
-Build from the repository root after placing the SDK archive there:
+## Build and run
+
+Copy `.env.example` to `.env` and set `PEPPER_IP` and `ESP32_IP`. Then run
+from the repository root:
 
 ```sh
-docker build -t pepper-bridge .
+docker compose up --build
 ```
 
-To use a different compatible SDK archive in the build context:
+For a compatible SDK archive with a different filename, build the bridge with
+`docker compose build --build-arg NAOQI_SDK_ARCHIVE=your-sdk.tar.gz pepper-bridge`
+before starting Compose.
 
-```sh
-docker build --build-arg NAOQI_SDK_ARCHIVE=your-sdk.tar.gz -t pepper-bridge .
-```
+Compose starts the Pi audio service with its existing `/dev/snd` device access,
+audio group, and server configuration. The bridge container uses the image
+source at `/opt/pepper-bridge`; its repository mount includes the new package
+structure. It starts after the one-shot `binfmt` service completes.
 
-## Run with Docker Compose
-
-Set `PEPPER_IP` and `ESP32_IP` in `.env` (copy `.env.example` as a starting point):
-
-```sh
-docker compose up -d --build
-```
-
-On ARM64 hosts, Compose first runs a privileged one-shot `binfmt` service to
-register amd64 emulation with the host kernel. The bridge starts after this
-registration completes. This is needed because the bundled NAOqi SDK is Linux
-x86_64. For one-off `docker compose run` commands, do not pass `--no-deps`, so
-Compose can run the registration service first.
-
-The bridge is published on port `9999` by default. Set `BRIDGE_PORT` in `.env`
-to change the host port, or set `ESP32_PORT` to change the ESP32 server port.
-Set `PEPPER_LEDS_ENABLED=false` in `.env` when using Choregraphe's virtual
-robot, which does not provide LED hardware. The default is `true` for a real
-Pepper.
-The container must be able to reach Pepper on TCP port 9559 and the ESP32 audio
-server on its configured port. Stop it with `docker compose down`.
-
-`ESP32Client` in `esp32_client.py` uses the same ESP32 for both sensors:
-`read_radar_status()` fetches the `/radar` JSON endpoint on HTTP port 80, and
-`person_present()` returns its `inRange` value (the firmware's 45–225 cm
-capture zone). `start_microphone_recording(on_audio, on_end)` streams microphone PCM over the
-configured TCP port, and `stop()` closes that stream. `ESP32AudioClient` is
-retained as a backwards-compatible alias.
+The NAOqi SDK image is Linux amd64. On ARM hosts, Compose runs the privileged
+one-shot `tonistiigi/binfmt` service to register amd64 emulation before starting
+the bridge. If you need to register it manually, use:
 
 ```sh
 sudo docker run --privileged --rm tonistiigi/binfmt --install amd64
 sudo docker run --rm --platform linux/amd64 debian:bookworm-slim /bin/echo amd64-ok
 ```
+
+The bridge listens on `BRIDGE_HOST` and `BRIDGE_PORT` inside the container
+(Compose binds it to `0.0.0.0:9999`). `BRIDGE_PORT` controls the published host
+port. Pepper's NAOqi port is configurable with `PEPPER_PORT` (default 9559).
+`ESP32_PORT`, `AUDIO_HOST`, and `AUDIO_PORT` configure microphone transport.
+The Pi audio service keeps its existing port, input, and device settings.
+
+Set `PEPPER_LEDS_ENABLED=false` for a virtual robot without LED hardware. Set
+`PRESENCE_SOURCE=esp32` to use the radar's `inRange` response (default), or
+`PRESENCE_SOURCE=pepper` to use Pepper's PeoplePerception values from
+`ALMemory`. A failure to read the selected source returns an error response;
+the bridge does not report a hard-coded presence value.
+
+## Runtime behavior
+
+The bridge keeps the existing TCP framing: `J` JSON commands/responses, `P`
+PCM payloads, and `F` playback finish frames. The active `stream_audio`
+command buffers up to 32 MiB before playing at 48 kHz stereo s16le; the
+microphone reports 16 kHz mono s16le. No wire framing, command names, sample
+formats, or size limits were changed.
+
+Gesture execution runs as a NAOqi task with a monitor worker, so the TCP reader
+can continue receiving commands. The bridge immediately returns the existing
+success/action/animation
+response with an additional `execution: started` field. It does not send a
+second completion frame, which keeps the one-response-per-command behavior used
+by current clients. While a gesture or streamed audio is active, conflicting
+Pepper motion/audio requests are rejected. Completion and animation failures
+are recorded in the bridge log.
+
+On SIGINT, SIGTERM, or server shutdown, the bridge stops ESP32 audio workers,
+closes the client and listener sockets, stops awareness and LED workers, resets
+audio stream state, and asks Pepper to rest. A backend client disconnect only
+stops that client's microphone stream and discards any unfinished buffered
+playback; it does not close Pepper resources, so another client can connect.
+
+Stop the Compose services with `docker compose down`.

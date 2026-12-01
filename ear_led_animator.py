@@ -3,8 +3,6 @@ import threading
 import math
 import logging
 
-from naoqi import ALProxy
-
 log = logging.getLogger(__name__)
 
 
@@ -17,8 +15,10 @@ class EarLedAnimator(object):
         "off"
     )
 
-    def __init__(self, ip, port=9559):
-        self.leds = ALProxy("ALLeds", ip, port)
+    def __init__(self, leds):
+        if leds is None:
+            raise ValueError("EarLedAnimator requires a shared ALLeds proxy")
+        self.leds = leds
 
         self._state = "idle"
         self._lock = threading.Lock()
@@ -149,6 +149,9 @@ class EarLedAnimator(object):
         self._thread.join(3.0)
 
         if not self._thread.is_alive():
-            self.leds.off("EarLeds")
+            try:
+                self.leds.off("EarLeds")
+            except Exception:
+                log.exception("Failed to turn off ear LEDs")
         else:
             log.warning("Ear LED animator did not stop cleanly")

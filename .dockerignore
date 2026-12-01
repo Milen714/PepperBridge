@@ -1,4 +1,7 @@
 .git
+.aws/
+.codex/
+.agents/
 .env
 .env.*
 !.env.example
@@ -16,3 +19,4 @@ venv/
 env/
 *.bat
 QICLI.md
+pynaoqi-python2.7-2.8.7.4-linux64-20210819_141148/

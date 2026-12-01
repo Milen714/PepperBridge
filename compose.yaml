@@ -40,8 +40,10 @@ services:
       - ".:/opt/pepper-bridge"
     environment:
       PEPPER_IP: ${PEPPER_IP:-192.168.1.122}
+      PEPPER_PORT: ${PEPPER_PORT:-9559}
       ESP32_IP: ${ESP32_IP:-192.168.1.150}
       ESP32_PORT: ${ESP32_PORT:-50005}
+      PRESENCE_SOURCE: ${PRESENCE_SOURCE:-esp32}
       AUDIO_HOST: ${AUDIO_HOST:-pi-audio}
       AUDIO_PORT: ${AUDIO_PORT:-50005}
       PEPPER_LEDS_ENABLED: ${PEPPER_LEDS_ENABLED:-true}

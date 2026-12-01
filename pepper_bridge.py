@@ -18,10 +18,15 @@ TYPE_FINISH = b"F"
 
 class PepperBridge:
     def __init__(
-        self, pepper_ip, esp32_ip, host="127.0.0.1", port=9999, esp32_port=50005
+        self, pepper_ip, esp32_ip, host="127.0.0.1", port=9999,
+        esp32_port=50005, pepper_port=9559, presence_source=None
     ):
-        self.pepper = PepperController(pepper_ip)
         self.esp32 = ESP32Client(esp32_ip, esp32_port)
+        presence_source = presence_source or os.environ.get("PRESENCE_SOURCE", "esp32")
+        self.pepper = PepperController(
+            pepper_ip, pepper_port, presence_source=presence_source,
+            radar_client=self.esp32
+        )
         self.audio_client = None
         self.host, self.port = host, int(port)
         self.server = None
@@ -31,7 +36,6 @@ class PepperBridge:
         self.play_text = ""
         self.MAX_PLAY_BYTES = 32 * 1024 * 1024
 
-        audio_source = os.environ.get("AUDIO_SOURCE", "esp32").strip().lower()
         audio_host = os.environ.get("AUDIO_HOST", "").strip()
         audio_port = int(os.environ.get("AUDIO_PORT", esp32_port))
 
@@ -39,7 +43,8 @@ class PepperBridge:
             self.audio_client = ESP32Client(audio_host, audio_port)
         else:
             self.audio_client = self.esp32
-        
+        self._closed = False
+        self._close_lock = threading.Lock()
 
     def send(self, kind, payload):
         with self.write_lock:
@@ -60,14 +65,6 @@ class PepperBridge:
         except Exception:
             log.exception("Cannot deliver microphone completion")
 
-    def macarena(self):
-        try:
-            # self.pepper.stop()
-            self.pepper.do_macarena()
-            self.send(b"J", {"status": "success"})
-        except Exception as exc:
-            log.exception("Macarena failed")
-            self.send(b"J", {"status": "error", "message": str(exc)})
 
     def command(self, msg):
         command = msg.get("command")
@@ -134,9 +131,7 @@ class PepperBridge:
         elif command == "person_present":
             log.info("Checking for person presence...")
             try:
-                # present = self.pepper.is_person_present()
-                # present = self.esp32.person_present()
-                present = True  # For testing purposes, always return True
+                present = self.pepper.is_person_present()
                 log.info("Presence detection result: %s", present)
 
                 self.send(b"J", {"status": "success", "present": present})
@@ -185,6 +180,7 @@ class PepperBridge:
             self.audio_client.stop()
             self.client = None
             self.play_buffer = None
+            self.play_text = ""
 
     def start(self):
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -199,27 +195,36 @@ class PepperBridge:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.serve_client(client)
                 client.close()
+        except (OSError, socket.error):
+            if not self._closed:
+                raise
         finally:
-            self.audio_client.stop()
-            self.server.close()
+            self.close()
 
-
-if __name__ == "__main__":
-    bridge = PepperBridge(
-        # pepper_ip=os.environ.get("PEPPER_IP", "192.168.1.122"),
-        pepper_ip=os.environ.get("PEPPER_IP", "milen.local"),  # home
-        # esp32_ip=os.environ.get('ESP32_IP', '192.168.1.93'), #alkmaar
-        # esp32_ip=os.environ.get('ESP32_IP', '172.27.134.130'), #hotspot
-        # esp32_ip=os.environ.get("ESP32_IP", "peppermic.local"),  # .LOCAL
-        esp32_ip=os.environ.get('ESP32_IP', '192.168.1.17'),    #home
-        host=os.environ.get("BRIDGE_HOST", "127.0.0.1"),
-        port=int(os.environ.get("BRIDGE_PORT", "9999")),
-        esp32_port=int(os.environ.get("ESP32_PORT", "50005")),
-    )
-    try:
-        bridge.start()
-
-    except KeyboardInterrupt:
-        log.info("Bridge shutting down")
-    except Exception:
-        log.exception("Bridge failed")
+    def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        for audio_client in (self.audio_client, self.esp32):
+            if audio_client is not None:
+                try:
+                    audio_client.stop()
+                except Exception:
+                    log.exception("Failed to stop ESP32 client")
+        client = self.client
+        if client is not None:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except socket.error:
+                pass
+            try:
+                client.close()
+            except socket.error:
+                pass
+        if self.server is not None:
+            try:
+                self.server.close()
+            except socket.error:
+                pass
+        self.pepper.close()

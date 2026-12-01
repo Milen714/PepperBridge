@@ -17,7 +17,8 @@ COPY docker/extract_sdk.py /tmp/extract_sdk.py
 # own libpython2.7, which must not override that runtime through LD_LIBRARY_PATH.
 RUN python2.7 /tmp/extract_sdk.py /tmp/naoqi-sdk.tar.gz "${QI_SDK_PREFIX}"
 
-COPY *.py ${APP_DIR}/
+COPY app.py pepper_bridge.py pepper_controller.py pepper_animations.py ear_led_animator.py esp32_client.py bridge_protocol.py ${APP_DIR}/
+COPY pepper/ ${APP_DIR}/pepper/
 COPY docker/entrypoint.sh /usr/local/bin/pepper-bridge-entrypoint
 
 EXPOSE 9999

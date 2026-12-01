@@ -5,6 +5,12 @@ Verify each path and physical movement on the target Pepper before public use.
 """
 
 ANIMATIONS = {
+    "listening_nod": (
+        "ddss-test-gestures/listening_nod",
+    ),
+    "epic_sax_dance": (
+        "ddss-test-gestures/epic_sax_dance",
+    ),
     "wave": (
         "animations/Stand/Gestures/Hey_1",
         "animations/Stand/Gestures/Hey_3",

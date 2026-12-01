@@ -38,6 +38,11 @@ class PepperBridge:
         self.play_text = ""
         self.MAX_PLAY_BYTES = 32 * 1024 * 1024
 
+        self._closed = False
+        self._close_lock = threading.Lock()
+        self.init_audio_host(audio_host, audio_port, esp32_ip)
+
+    def init_audio_host(self, audio_host, audio_port, esp32_ip):
         audio_host = (audio_host or "").strip()
         audio_port = int(audio_port)
 
@@ -45,8 +50,6 @@ class PepperBridge:
             self.audio_client = ESP32Client(audio_host, audio_port)
         else:
             self.audio_client = self.esp32
-        self._closed = False
-        self._close_lock = threading.Lock()
 
     def send(self, kind, payload):
         with self.write_lock:

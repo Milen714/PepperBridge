@@ -26,7 +26,7 @@ echo Found Pepper IP: %PEPPER_IP%
 echo ----------------------------------------------------
 
 echo [1/3] Testing microphone energy level...
-.\qicli.exe --qi-url=tcp://192.168.1.122:9559 call ALAudioDevice.getFrontMicEnergy
+.\qicli.exe --qi-url=tcp://%PEPPER_IP%:9559 call ALAudioDevice.getFrontMicEnergy
 echo.
 
 

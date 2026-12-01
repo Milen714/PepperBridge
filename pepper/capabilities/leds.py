@@ -1,7 +1,7 @@
 import logging
 import threading
 
-from ear_led_animator import EarLedAnimator
+from pepper.capabilities.ear_led_animator import EarLedAnimator
 
 log = logging.getLogger(__name__)
 
@@ -13,6 +13,7 @@ class LedCapability(object):
         self.leds = leds
         self.enabled = leds is not None
         self._lock = threading.Lock()
+        self._closed = False
         self._state = None
         self.ear_animator = None
         if self.enabled:
@@ -46,6 +47,10 @@ class LedCapability(object):
             log.exception("Failed to set LED state")
 
     def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         if self.ear_animator is not None:
             self.ear_animator.close()
         if self.enabled:

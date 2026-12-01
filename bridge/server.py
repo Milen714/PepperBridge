@@ -4,9 +4,9 @@ import os
 import socket
 import threading
 
-from bridge_protocol import decode_json, recv_frame, send_frame
-from esp32_client import ESP32Client
-from pepper_controller import PepperController
+from bridge.protocol import decode_json, recv_frame, send_frame
+from clients.esp32 import ESP32Client
+from pepper.controller import PepperController
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("PepperBridge")
@@ -18,11 +18,13 @@ TYPE_FINISH = b"F"
 
 class PepperBridge:
     def __init__(
-        self, pepper_ip, esp32_ip, host="127.0.0.1", port=9999,
-        esp32_port=50005, pepper_port=9559, presence_source=None
+        self, pepper_ip, esp32_ip, host="0.0.0.0", port=9999,
+        esp32_port=50005, pepper_port=9559, presence_source=None,
+        audio_host="pi-audio", audio_port=50005
     ):
         self.esp32 = ESP32Client(esp32_ip, esp32_port)
-        presence_source = presence_source or os.environ.get("PRESENCE_SOURCE", "esp32")
+        if presence_source is None:
+            presence_source = os.environ.get("PRESENCE_SOURCE", "esp32")
         self.pepper = PepperController(
             pepper_ip, pepper_port, presence_source=presence_source,
             radar_client=self.esp32
@@ -36,8 +38,8 @@ class PepperBridge:
         self.play_text = ""
         self.MAX_PLAY_BYTES = 32 * 1024 * 1024
 
-        audio_host = os.environ.get("AUDIO_HOST", "").strip()
-        audio_port = int(os.environ.get("AUDIO_PORT", esp32_port))
+        audio_host = (audio_host or "").strip()
+        audio_port = int(audio_port)
 
         if audio_host and audio_host != esp32_ip:
             self.audio_client = ESP32Client(audio_host, audio_port)
@@ -96,6 +98,17 @@ class PepperBridge:
                     b"J", {"status": "error", "message": "Playback already active"}
                 )
                 return
+            active_activity = self.pepper.activities.active_name()
+            if active_activity is not None:
+                self.send(
+                    b"J",
+                    {
+                        "status": "error",
+                        "message": "Pepper activity already active: %s" %
+                        active_activity,
+                    },
+                )
+                return
             if (
                 msg.get("sample_rate") != 48000
                 or msg.get("channels") != 2
@@ -111,6 +124,8 @@ class PepperBridge:
             self.send(b"J", {"status": "ready_for_audio"})
         elif command == "speak":
             try:
+                if self.play_buffer is not None:
+                    raise RuntimeError("Cannot speak while audio is buffered")
                 self.pepper.set_led_state("speaking")
                 self.pepper.speak(msg.get("target", ""))
                 self.send(b"J", {"status": "success"})

@@ -1,0 +1,8 @@
+services:
+  pepper-bridge:
+    volumes:
+      - "./app.py:/opt/pepper-bridge/app.py"
+      - "./bridge:/opt/pepper-bridge/bridge"
+      - "./clients:/opt/pepper-bridge/clients"
+      - "./pepper:/opt/pepper-bridge/pepper"
+      - "./assets:/opt/pepper-bridge/assets"

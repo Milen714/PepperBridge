@@ -18,7 +18,7 @@ services:
       - "./pi_audio/server.py:/app/server.py:ro"
     environment:
       AUDIO_PORT: ${AUDIO_PORT:-50005}
-      AUDIO_INPUT: ${AUDIO_INPUT:-i2s}
+      AUDIO_INPUT: ${AUDIO_INPUT:-webcam}
       AUDIO_DEVICE: ${AUDIO_DEVICE:-}
       SAMPLE_RATE: 16000
       CHUNK_SAMPLES: 512
@@ -35,9 +35,7 @@ services:
       pi-audio:
         condition: service_started
     ports:
-      - "${BRIDGE_PORT:-9999}:9999"
-    volumes:
-      - ".:/opt/pepper-bridge"
+      - "${BRIDGE_PORT:-9999}:${BRIDGE_PORT:-9999}"
     environment:
       PEPPER_IP: ${PEPPER_IP:-192.168.1.122}
       PEPPER_PORT: ${PEPPER_PORT:-9559}
@@ -47,5 +45,5 @@ services:
       AUDIO_HOST: ${AUDIO_HOST:-pi-audio}
       AUDIO_PORT: ${AUDIO_PORT:-50005}
       PEPPER_LEDS_ENABLED: ${PEPPER_LEDS_ENABLED:-true}
-      BRIDGE_HOST: 0.0.0.0
-      BRIDGE_PORT: 9999
+      BRIDGE_HOST: ${BRIDGE_HOST:-0.0.0.0}
+      BRIDGE_PORT: ${BRIDGE_PORT:-9999}

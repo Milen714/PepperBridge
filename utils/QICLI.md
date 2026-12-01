@@ -12,4 +12,4 @@ set PYTHONPATH=C:\PepperSDK\pynaoqi-python2.7-2.8.7.4-win64-vs2015-20210818_2106
 
 dir "%PYTHONPATH%\naoqi.py"
 
-C:\Python27\python.exe test.py
+C:\Python27\python.exe utils\run_pepper.py

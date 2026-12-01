@@ -126,7 +126,3 @@ class ESP32Client(object):
         """Request microphone stream shutdown without waiting for the worker."""
         self._stop.set()
         self._close_socket()
-
-
-# Backwards-compatible class name for existing integrations.
-ESP32AudioClient = ESP32Client

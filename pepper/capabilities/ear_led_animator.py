@@ -23,6 +23,8 @@ class EarLedAnimator(object):
         self._state = "idle"
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._close_lock = threading.Lock()
+        self._closed = False
 
         # Both ears share the same angular positions.
         # Each custom group controls 1 LED per ear.
@@ -145,6 +147,10 @@ class EarLedAnimator(object):
             self._stop.wait(delay)
 
     def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         self._stop.set()
         self._thread.join(3.0)
 

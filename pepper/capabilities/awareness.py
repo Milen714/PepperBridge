@@ -1,4 +1,5 @@
 import logging
+import threading
 
 log = logging.getLogger(__name__)
 
@@ -6,6 +7,8 @@ log = logging.getLogger(__name__)
 class AwarenessCapability(object):
     def __init__(self, awareness):
         self.awareness = awareness
+        self._close_lock = threading.Lock()
+        self._closed = False
 
     def start_looking_at_user(self):
         self.awareness.setEngagementMode("FullyEngaged")
@@ -16,6 +19,10 @@ class AwarenessCapability(object):
         self.awareness.stopAwareness()
 
     def close(self):
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         try:
             self.stop_looking_at_user()
         except Exception:

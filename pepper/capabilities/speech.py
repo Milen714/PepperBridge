@@ -1,12 +1,19 @@
 import logging
 import threading
+import time
 
 log = logging.getLogger(__name__)
 
 
 class SpeechCapability(object):
+    """Run animated speech, optionally paired with its existing PCM buffer."""
+
+    SAMPLE_RATE = 48000
+    BYTES_PER_FRAME = 4
+    CHUNK_BYTES = 4000 * BYTES_PER_FRAME
+
     def __init__(self, motion, posture, tts, animated_speech,
-                 speaking_movement, awareness, audio):
+                 speaking_movement, awareness, audio, coordinator):
         self.motion = motion
         self.posture = posture
         self.tts = tts
@@ -14,54 +21,171 @@ class SpeechCapability(object):
         self.speaking_movement = speaking_movement
         self.awareness = awareness
         self.audio = audio
+        self.coordinator = coordinator
         self._lock = threading.Lock()
-        self._task_ids = []
+        self._operation = None
+        self._closed = False
 
     def speak(self, text="Hello! Nice to meet you.", audio_buffer=None):
+        activity = "animated speech with PCM" if audio_buffer else "animated speech"
+        operation = self._begin(activity)
+        task_id = None
         try:
             self.motion.wakeUp()
+            self._raise_if_cancelled(operation)
             self.posture.goToPosture("StandInit", 0.4)
+            self._raise_if_cancelled(operation)
             self.awareness.start_looking_at_user()
+            self._raise_if_cancelled(operation)
             self.tts.setVolume(0.0)
             self.animated_speech.setBodyLanguageMode(2)
             self.speaking_movement.setEnabled(True)
             if not isinstance(text, unicode):
                 text = text.decode("utf-8")
             task_id = self.animated_speech.post.say(text.encode("utf-8"))
+            if not task_id:
+                task_id = None
+                raise RuntimeError("NAOqi did not start the speech task")
             with self._lock:
-                active_tasks = []
-                for previous_id in self._task_ids:
-                    try:
-                        if self.animated_speech.isRunning(previous_id):
-                            active_tasks.append(previous_id)
-                    except Exception:
-                        log.debug("Could not inspect speech task %s", previous_id)
-                self._task_ids = active_tasks + [task_id]
+                operation["task_id"] = task_id
+            self._raise_if_cancelled(operation)
             if audio_buffer:
-                self.play_raw_audio_buffer(audio_buffer)
+                self._submit_buffer(operation, audio_buffer)
+            self._start_monitor(operation)
         except Exception:
             log.exception("Pepper speech failed")
+            if task_id is not None:
+                self._stop_task(task_id, "speech startup failed")
+            self._wait_for_pcm_drain(operation)
             try:
                 self.awareness.stop_looking_at_user()
             except Exception:
-                log.exception("Failed to stop awareness")
+                log.exception("Failed to stop awareness after speech error")
+            self._finish(operation)
             raise
+
+    def play_raw_audio_buffer(self, raw_bytes):
+        if not raw_bytes:
+            return
+        operation = self._begin("buffered PCM playback")
+        try:
+            self._submit_buffer(operation, raw_bytes)
+            self._start_monitor(operation)
+        except Exception:
+            log.exception("Failed to play PCM through Pepper")
+            self._wait_for_pcm_drain(operation)
+            self._finish(operation)
+            raise
+
+    def _begin(self, name):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Speech capability is closed")
+            if self._operation is not None:
+                raise RuntimeError("Speech operation already active")
+            token = self.coordinator.acquire(name)
+            operation = {
+                "name": name,
+                "token": token,
+                "task_id": None,
+                "audio_deadline": 0.0,
+                "cancel": threading.Event(),
+                "worker": None,
+                "finished": False,
+            }
+            self._operation = operation
+            return operation
+
+    def _send_raw_audio(self, raw_bytes):
+        log.info("Submitting raw PCM buffer to Pepper (%s bytes)", len(raw_bytes))
+        for offset in range(0, len(raw_bytes), self.CHUNK_BYTES):
+            byte_chunk = raw_bytes[offset:offset + self.CHUNK_BYTES]
+            frames = len(byte_chunk) // self.BYTES_PER_FRAME
+            self.audio.sendRemoteBufferToOutput(int(frames), str(byte_chunk))
+
+    def _submit_buffer(self, operation, raw_bytes):
+        duration = float(len(raw_bytes)) / (
+            self.SAMPLE_RATE * self.BYTES_PER_FRAME
+        )
+        operation["audio_deadline"] = time.time() + duration
+        self._send_raw_audio(raw_bytes)
+        operation["audio_deadline"] = time.time() + duration
+
+    def _raise_if_cancelled(self, operation):
+        if operation["cancel"].is_set():
+            raise RuntimeError("Speech operation was cancelled during shutdown")
+
+    def _wait_for_pcm_drain(self, operation):
+        remaining = operation["audio_deadline"] - time.time()
+        if remaining > 0 and not operation["cancel"].is_set():
+            operation["cancel"].wait(remaining)
+
+    def _start_monitor(self, operation):
+        worker = threading.Thread(target=self._watch, args=(operation,))
+        worker.daemon = True
+        with self._lock:
+            if self._closed or operation["cancel"].is_set():
+                raise RuntimeError("Speech capability is shutting down")
+            operation["worker"] = worker
+            worker.start()
+
+    def _watch(self, operation):
+        task_id = operation["task_id"]
+        try:
+            while not operation["cancel"].is_set():
+                speech_active = (
+                    task_id is not None and
+                    self.animated_speech.isRunning(task_id)
+                )
+                audio_active = time.time() < operation["audio_deadline"]
+                if not speech_active and not audio_active:
+                    if task_id is not None:
+                        timed_out = self.animated_speech.wait(task_id, 0)
+                        if timed_out:
+                            raise RuntimeError("NAOqi speech task wait timed out")
+                    log.info("Pepper activity completed: %s", operation["name"])
+                    return
+                operation["cancel"].wait(0.1)
+            log.info("Pepper activity cancelled: %s", operation["name"])
+        except Exception:
+            log.exception("Pepper activity failed: %s", operation["name"])
+            if task_id is not None:
+                self._stop_task(task_id, "speech task failed")
+        finally:
+            self._finish(operation)
+
+    def _stop_task(self, task_id, reason):
+        try:
+            if self.animated_speech.isRunning(task_id):
+                self.animated_speech.stop(task_id)
+                log.info("Stopped NAOqi speech task %s (%s)", task_id, reason)
+        except Exception:
+            log.exception("Could not stop NAOqi speech task %s", task_id)
+
+    def _finish(self, operation):
+        with self._lock:
+            if operation["finished"]:
+                return
+            operation["finished"] = True
+            if self._operation is operation:
+                self._operation = None
+        self.coordinator.release(operation["token"])
 
     def close(self):
         with self._lock:
-            task_ids = self._task_ids
-            self._task_ids = []
-        for task_id in task_ids:
-            try:
-                if self.animated_speech.isRunning(task_id):
-                    self.animated_speech.stop(task_id)
-            except Exception:
-                log.exception("Failed to stop animated speech task %s", task_id)
-
-    def play_raw_audio_buffer(self, raw_bytes):
-        log.info("Playing raw PCM buffer through Pepper (%s bytes)", len(raw_bytes))
-        chunk_size_bytes = 4000 * 4
-        for offset in range(0, len(raw_bytes), chunk_size_bytes):
-            byte_chunk = raw_bytes[offset:offset + chunk_size_bytes]
-            frames = len(byte_chunk) // 4
-            self.audio.sendRemoteBufferToOutput(int(frames), str(byte_chunk))
+            if self._closed:
+                return
+            self._closed = True
+            operation = self._operation
+            if operation is None:
+                return
+            operation["cancel"].set()
+            task_id = operation["task_id"]
+            worker = operation["worker"]
+        if task_id is not None:
+            self._stop_task(task_id, "bridge shutdown")
+        if worker is not None and worker.is_alive():
+            worker.join(3.0)
+            if worker.is_alive():
+                log.warning("Speech worker did not stop before shutdown")
+        self._finish(operation)

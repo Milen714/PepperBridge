@@ -18,5 +18,6 @@ venv/
 .venv/
 env/
 *.bat
-QICLI.md
+experiments/
+utils/
 pynaoqi-python2.7-2.8.7.4-linux64-20210819_141148/

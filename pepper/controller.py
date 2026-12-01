@@ -2,7 +2,8 @@
 import logging
 import threading
 
-from pepper_animations import ANIMATIONS
+from assets.pepper_animations import ANIMATIONS
+from pepper.activity import ActivityCoordinator
 from pepper.capabilities.animation import AnimationCapability
 from pepper.capabilities.audio import AudioCapability
 from pepper.capabilities.awareness import AwarenessCapability
@@ -23,6 +24,7 @@ class PepperController(object):
                  radar_client=None, leds_enabled=None):
         self.ip = ip
         self.port = int(port)
+        presence_source = PresenceCapability.validate_source(presence_source)
         self._closed = False
         self._close_lock = threading.Lock()
         self.services = PepperServices(ip, self.port, leds_enabled)
@@ -31,21 +33,21 @@ class PepperController(object):
             memory=self.services.get("memory"),
             radar_client=radar_client,
         )
-        activity_lock = threading.Lock()
+        self.activities = ActivityCoordinator()
         self.awareness = AwarenessCapability(self.services.get("awareness"))
         self.leds = LedCapability(self.services.get("leds"))
         self.audio = AudioCapability(
             self.services.get("audio"), self.services.get("motion"),
-            self.services.get("tts"), self.leds, activity_lock
+            self.services.get("tts"), self.leds, self.activities
         )
         self.speech = SpeechCapability(
             self.services.get("motion"), self.services.get("posture"),
             self.services.get("tts"), self.services.get("animated_speech"),
             self.services.get("speaking_movement"), self.awareness,
-            self.services.get("audio")
+            self.services.get("audio"), self.activities
         )
         self.animation = AnimationCapability(
-            self.services.get("animation_player"), self.audio, activity_lock
+            self.services.get("animation_player"), self.activities
         )
 
     def start_looking_at_user(self):

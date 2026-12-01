@@ -15,7 +15,7 @@ log = logging.getLogger("pi-audio")
 
 BIND_HOST = os.environ.get("AUDIO_BIND_HOST", "0.0.0.0")
 PORT = int(os.environ.get("AUDIO_PORT", "50005"))
-AUDIO_INPUT = os.environ.get("AUDIO_INPUT", "i2s").strip().lower()
+AUDIO_INPUT = os.environ.get("AUDIO_INPUT", "webcam").strip().lower()
 DEVICE_OVERRIDE = os.environ.get("AUDIO_DEVICE", "").strip()
 SAMPLE_RATE = int(os.environ.get("SAMPLE_RATE", "16000"))
 CHUNK_SAMPLES = int(os.environ.get("CHUNK_SAMPLES", "512"))

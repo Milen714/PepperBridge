@@ -3,91 +3,107 @@ import random
 import threading
 import time
 
-from pepper_animations import ANIMATIONS
+from assets.pepper_animations import ANIMATIONS
 
 log = logging.getLogger(__name__)
 
 
 class AnimationCapability(object):
-    def __init__(self, animation_player, audio, activity_lock):
+    """Schedule gestures without blocking the bridge's socket reader."""
+
+    def __init__(self, animation_player, coordinator):
         self.animation_player = animation_player
-        self.audio = audio
-        self.activity_lock = activity_lock
+        self.coordinator = coordinator
         self.animations = ANIMATIONS
         self._lock = threading.Lock()
-        self._thread = None
+        self._operation = None
         self._closed = False
         self._indices = {}
-        self._task_id = None
-        self._stop = threading.Event()
 
     def execute(self, action):
         variants = self.animations.get(action)
         if not variants:
             raise ValueError("Unsupported gesture: %s" % action)
-        if self._closed or not self._lock.acquire(False):
-            raise RuntimeError("Gesture already in progress")
-        activity_acquired = False
-        try:
-            if not self.activity_lock.acquire(False):
-                raise RuntimeError("Another Pepper activity is in progress")
-            activity_acquired = True
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Animation capability is closed")
+            if self._operation is not None:
+                raise RuntimeError("Gesture already in progress")
+            token = self.coordinator.acquire("animation")
             index = self._indices.get(action, 0)
             animation = variants[index % len(variants)]
-            self._stop.clear()
-            task_id = self.animation_player.post.run(animation)
-            self._task_id = task_id
-            worker = threading.Thread(
-                target=self._watch, args=(action, index, animation, task_id)
-            )
-            worker.daemon = True
-            self._thread = worker
             try:
+                task_id = self.animation_player.post.run(animation)
+                if not task_id:
+                    raise RuntimeError("NAOqi did not start the animation task")
+            except Exception:
+                self.coordinator.release(token)
+                log.exception("Could not start animation %s", animation)
+                raise
+            operation = {
+                "action": action,
+                "animation": animation,
+                "index": index,
+                "task_id": task_id,
+                "token": token,
+                "cancel": threading.Event(),
+                "worker": None,
+            }
+            self._operation = operation
+            try:
+                worker = threading.Thread(target=self._watch, args=(operation,))
+                worker.daemon = True
+                operation["worker"] = worker
                 worker.start()
             except Exception:
+                operation["cancel"].set()
                 try:
                     self.animation_player.stop(task_id)
                 except Exception:
                     log.exception("Could not stop animation after monitor startup failure")
-                self._task_id = None
+                self._operation = None
+                self.coordinator.release(token)
                 raise
-            activity_acquired = False
-            return {
-                "status": "success", "action": action,
-                "animation": animation, "execution": "started",
-            }
-        except Exception:
-            if activity_acquired:
-                self.activity_lock.release()
-            self._lock.release()
-            raise
+        log.info("Started Pepper animation %s (task %s)", animation, task_id)
+        return {
+            "status": "success",
+            "action": action,
+            "animation": animation,
+            "execution": "started",
+        }
 
-    def _watch(self, action, index, animation, task_id):
+    def _watch(self, operation):
+        task_id = operation["task_id"]
         try:
-            while not self._stop.is_set() and self.animation_player.isRunning(task_id):
-                self._stop.wait(0.1)
-            self._indices[action] = index + 1
-            if self._stop.is_set():
-                log.info("Animation stopped: %s", animation)
+            # NAOqi's post call returns a task ID; wait here, away from the TCP
+            # reader, so task failures surface and variant selection is reliable.
+            timed_out = self.animation_player.wait(task_id, 0)
+            if timed_out:
+                raise RuntimeError("NAOqi animation task wait timed out")
+            if operation["cancel"].is_set():
+                log.info("Pepper animation cancelled: %s", operation["animation"])
             else:
-                log.info("Animation completed: %s", animation)
+                self._indices[operation["action"]] = operation["index"] + 1
+                log.info("Pepper animation completed: %s", operation["animation"])
         except Exception:
-            log.exception("Animation failed: %s", animation)
+            log.exception("Pepper animation failed: %s", operation["animation"])
         finally:
-            self._task_id = None
-            self._thread = None
-            self.activity_lock.release()
-            self._lock.release()
+            with self._lock:
+                if self._operation is operation:
+                    self._operation = None
+            self.coordinator.release(operation["token"])
 
     def execute_random(self):
         return self.execute(random.choice(list(self.animations.keys())))
 
     def test_all(self):
-        if self._closed or not self._lock.acquire(False):
-            raise RuntimeError("Gesture already in progress")
-        if not self.activity_lock.acquire(False):
-            self._lock.release()
-            raise RuntimeError("Another Pepper activity is in progress")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Animation capability is closed")
+            if self._operation is not None:
+                raise RuntimeError("Gesture already in progress")
+            token = self.coordinator.acquire("animation catalog test")
+            self._operation = {"test": True}
         try:
             for action, variants in self.animations.items():
                 log.info("Testing animation action %s", action)
@@ -97,20 +113,27 @@ class AnimationCapability(object):
                     time.sleep(1)
                 time.sleep(2)
         finally:
-            self.activity_lock.release()
-            self._lock.release()
+            with self._lock:
+                self._operation = None
+            self.coordinator.release(token)
 
     def close(self):
-        self._closed = True
-        worker = self._thread
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            operation = self._operation
+            if operation is None or operation.get("test"):
+                return
+            operation["cancel"].set()
+            worker = operation["worker"]
+            task_id = operation["task_id"]
+        try:
+            self.animation_player.stop(task_id)
+            log.info("Requested cancellation of Pepper animation task %s", task_id)
+        except Exception:
+            log.exception("Could not stop Pepper animation task %s", task_id)
         if worker is not None and worker.is_alive():
-            self._stop.set()
-            task_id = self._task_id
-            if task_id is not None:
-                try:
-                    self.animation_player.stop(task_id)
-                except Exception:
-                    log.exception("Could not stop active Pepper animation")
             worker.join(3.0)
             if worker.is_alive():
-                log.warning("Animation did not finish before shutdown")
+                log.warning("Animation monitor did not stop before shutdown")

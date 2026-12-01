@@ -33,7 +33,7 @@ class PepperServices(object):
 
     REQUIRED = (
         "motion", "posture", "tts", "animated_speech", "speaking_movement",
-        "awareness", "audio", "memory", "animation_player",
+        "awareness", "memory", "animation_player",
     )
 
     def __init__(self, ip, port=9559, leds_enabled=None):
@@ -48,8 +48,12 @@ class PepperServices(object):
             self.proxies[key] = self._connect(key, required=True)
         # Tablet support is not used by the bridge and must not prevent startup.
         self.proxies["tablet"] = self._connect("tablet", required=False)
+        
         self.proxies["leds"] = (
             self._connect("leds", required=False) if self.leds_enabled else None
+        )
+        self.proxies["audio"] = (
+            self._connect("audio", required=False) if self.leds_enabled else None
         )
 
     def _connect(self, key, required):

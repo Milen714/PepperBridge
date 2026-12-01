@@ -11,6 +11,9 @@ ANIMATIONS = {
     "epic_sax_dance": (
         "ddss-test-gestures/epic_sax_dance",
     ),
+    "macarena": (
+        "ddss-test-gestures/Stand/Gestures/Macarena",
+    ),
     "wave": (
         "animations/Stand/Gestures/Hey_1",
         "animations/Stand/Gestures/Hey_3",

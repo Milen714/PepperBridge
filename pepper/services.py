@@ -17,6 +17,7 @@ SERVICE_NAMES = {
     "audio": "ALAudioDevice",
     "memory": "ALMemory",
     "animation_player": "ALAnimationPlayer",
+    "behavior_manager": "ALBehaviorManager",
     "leds": "ALLeds",
 }
 
@@ -48,6 +49,11 @@ class PepperServices(object):
             self.proxies[key] = self._connect(key, required=True)
         # Tablet support is not used by the bridge and must not prevent startup.
         self.proxies["tablet"] = self._connect("tablet", required=False)
+        # ALAnimationPlayer.run is blocking in the legacy ALProxy API, while
+        # ALBehaviorManager provides a targeted way to stop that behavior.
+        self.proxies["behavior_manager"] = self._connect(
+            "behavior_manager", required=False
+        )
         
         self.proxies["leds"] = (
             self._connect("leds", required=False) if self.leds_enabled else None

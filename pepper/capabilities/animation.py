@@ -11,8 +11,9 @@ log = logging.getLogger(__name__)
 class AnimationCapability(object):
     """Schedule gestures without blocking the bridge's socket reader."""
 
-    def __init__(self, animation_player, coordinator):
+    def __init__(self, animation_player, coordinator, behavior_manager=None):
         self.animation_player = animation_player
+        self.behavior_manager = behavior_manager
         self.coordinator = coordinator
         self.animations = ANIMATIONS
         self._lock = threading.Lock()
@@ -32,39 +33,29 @@ class AnimationCapability(object):
             token = self.coordinator.acquire("animation")
             index = self._indices.get(action, 0)
             animation = variants[index % len(variants)]
-            try:
-                task_id = self.animation_player.post.run(animation)
-                if not task_id:
-                    raise RuntimeError("NAOqi did not start the animation task")
-            except Exception:
-                self.coordinator.release(token)
-                log.exception("Could not start animation %s", animation)
-                raise
             operation = {
                 "action": action,
                 "animation": animation,
                 "index": index,
-                "task_id": task_id,
                 "token": token,
                 "cancel": threading.Event(),
                 "worker": None,
             }
             self._operation = operation
             try:
-                worker = threading.Thread(target=self._watch, args=(operation,))
+                # ALAnimationPlayer is a NAOqi 2 service. Its legacy ALProxy
+                # exposes run(), but not the generic wait()/stop() task methods.
+                # Keep its blocking run call off the TCP reader thread.
+                worker = threading.Thread(target=self._run, args=(operation,))
                 worker.daemon = True
                 operation["worker"] = worker
                 worker.start()
             except Exception:
                 operation["cancel"].set()
-                try:
-                    self.animation_player.stop(task_id)
-                except Exception:
-                    log.exception("Could not stop animation after monitor startup failure")
                 self._operation = None
                 self.coordinator.release(token)
                 raise
-        log.info("Started Pepper animation %s (task %s)", animation, task_id)
+        log.info("Started Pepper animation %s", animation)
         return {
             "status": "success",
             "action": action,
@@ -72,21 +63,20 @@ class AnimationCapability(object):
             "execution": "started",
         }
 
-    def _watch(self, operation):
-        task_id = operation["task_id"]
+    def _run(self, operation):
         try:
-            # NAOqi's post call returns a task ID; wait here, away from the TCP
-            # reader, so task failures surface and variant selection is reliable.
-            timed_out = self.animation_player.wait(task_id, 0)
-            if timed_out:
-                raise RuntimeError("NAOqi animation task wait timed out")
+            # ALAnimationPlayer.run blocks until the animation finishes.
+            self.animation_player.run(operation["animation"])
             if operation["cancel"].is_set():
                 log.info("Pepper animation cancelled: %s", operation["animation"])
             else:
                 self._indices[operation["action"]] = operation["index"] + 1
                 log.info("Pepper animation completed: %s", operation["animation"])
         except Exception:
-            log.exception("Pepper animation failed: %s", operation["animation"])
+            if operation["cancel"].is_set():
+                log.info("Pepper animation stopped: %s", operation["animation"])
+            else:
+                log.exception("Pepper animation failed: %s", operation["animation"])
         finally:
             with self._lock:
                 if self._operation is operation:
@@ -127,12 +117,18 @@ class AnimationCapability(object):
                 return
             operation["cancel"].set()
             worker = operation["worker"]
-            task_id = operation["task_id"]
-        try:
-            self.animation_player.stop(task_id)
-            log.info("Requested cancellation of Pepper animation task %s", task_id)
-        except Exception:
-            log.exception("Could not stop Pepper animation task %s", task_id)
+            animation = operation["animation"]
+        if self.behavior_manager is not None:
+            try:
+                self.behavior_manager.stopBehavior(animation)
+                log.info("Requested cancellation of Pepper animation %s", animation)
+            except Exception:
+                log.exception("Could not stop Pepper animation %s", animation)
+        else:
+            log.warning(
+                "ALBehaviorManager is unavailable; cannot stop animation %s",
+                animation,
+            )
         if worker is not None and worker.is_alive():
             worker.join(3.0)
             if worker.is_alive():

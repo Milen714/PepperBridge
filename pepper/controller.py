@@ -47,7 +47,8 @@ class PepperController(object):
             self.services.get("audio"), self.activities
         )
         self.animation = AnimationCapability(
-            self.services.get("animation_player"), self.activities
+            self.services.get("animation_player"), self.activities,
+            self.services.get("behavior_manager")
         )
 
     def start_looking_at_user(self):

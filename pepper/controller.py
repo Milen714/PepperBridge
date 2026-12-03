@@ -57,8 +57,9 @@ class PepperController(object):
     def stop_looking_at_user(self):
         return self.awareness.stop_looking_at_user()
 
-    def speak(self, text="Hello! Nice to meet you.", audio_buffer=None):
-        return self.speech.speak(text, audio_buffer)
+    def speak(self, text="Hello! Nice to meet you.", audio_buffer=None,
+              wait_for_completion=False):
+        return self.speech.speak(text, audio_buffer, wait_for_completion)
 
     def play_raw_audio_buffer(self, raw_bytes):
         return self.speech.play_raw_audio_buffer(raw_bytes)

@@ -26,7 +26,8 @@ class SpeechCapability(object):
         self._operation = None
         self._closed = False
 
-    def speak(self, text="Hello! Nice to meet you.", audio_buffer=None):
+    def speak(self, text="Hello! Nice to meet you.", audio_buffer=None,
+              wait_for_completion=False):
         activity = "animated speech with PCM" if audio_buffer else "animated speech"
         operation = self._begin(activity)
         task_id = None
@@ -52,6 +53,10 @@ class SpeechCapability(object):
             if audio_buffer:
                 self._submit_buffer(operation, audio_buffer)
             self._start_monitor(operation)
+            if wait_for_completion:
+                operation["done"].wait()
+                if operation["error"]:
+                    raise RuntimeError(operation["error"])
         except Exception:
             log.exception("Pepper speech failed")
             if task_id is not None:
@@ -90,26 +95,28 @@ class SpeechCapability(object):
                 "task_id": None,
                 "audio_deadline": 0.0,
                 "cancel": threading.Event(),
+                "done": threading.Event(),
+                "error": None,
                 "worker": None,
                 "finished": False,
             }
             self._operation = operation
             return operation
 
-    def _send_raw_audio(self, raw_bytes):
+    def _send_raw_audio(self, operation, raw_bytes):
         log.info("Submitting raw PCM buffer to Pepper (%s bytes)", len(raw_bytes))
         for offset in range(0, len(raw_bytes), self.CHUNK_BYTES):
             byte_chunk = raw_bytes[offset:offset + self.CHUNK_BYTES]
             frames = len(byte_chunk) // self.BYTES_PER_FRAME
             self.audio.sendRemoteBufferToOutput(int(frames), str(byte_chunk))
+            chunk_duration = float(frames) / self.SAMPLE_RATE
+            operation["audio_deadline"] = (
+                max(time.time(), operation["audio_deadline"]) + chunk_duration
+            )
 
     def _submit_buffer(self, operation, raw_bytes):
-        duration = float(len(raw_bytes)) / (
-            self.SAMPLE_RATE * self.BYTES_PER_FRAME
-        )
-        operation["audio_deadline"] = time.time() + duration
-        self._send_raw_audio(raw_bytes)
-        operation["audio_deadline"] = time.time() + duration
+        operation["audio_deadline"] = time.time()
+        self._send_raw_audio(operation, raw_bytes)
 
     def _raise_if_cancelled(self, operation):
         if operation["cancel"].is_set():
@@ -147,7 +154,8 @@ class SpeechCapability(object):
                     return
                 operation["cancel"].wait(0.1)
             log.info("Pepper activity cancelled: %s", operation["name"])
-        except Exception:
+        except Exception as exc:
+            operation["error"] = str(exc)
             log.exception("Pepper activity failed: %s", operation["name"])
             if task_id is not None:
                 self._stop_task(task_id, "speech task failed")
@@ -170,6 +178,7 @@ class SpeechCapability(object):
             if self._operation is operation:
                 self._operation = None
         self.coordinator.release(operation["token"])
+        operation["done"].set()
 
     def close(self):
         with self._lock:

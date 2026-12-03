@@ -181,9 +181,17 @@ class PepperBridge:
                     self.play_buffer = None
                     self.play_text = ""
                     try:
-                        self.pepper.speak(text, audio_buffer=samples)
+                        self.pepper.speak(
+                            text,
+                            audio_buffer=samples,
+                            wait_for_completion=True,
+                        )
                         self.send(
-                            b"J", {"status": "success", "message": "Audio played"}
+                            b"J",
+                            {
+                                "status": "playback_complete",
+                                "message": "Audio playback completed",
+                            },
                         )
                     except Exception as exc:
                         log.exception("Speaker playback failed")

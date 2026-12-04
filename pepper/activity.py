@@ -1,5 +1,6 @@
 """Serialize Pepper operations that use body motion or the loudspeakers."""
 import threading
+import time
 
 
 class ActivityCoordinator(object):
@@ -11,6 +12,8 @@ class ActivityCoordinator(object):
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._available = threading.Event()
+        self._available.set()
         self._token = None
         self._name = None
 
@@ -23,6 +26,7 @@ class ActivityCoordinator(object):
             token = object()
             self._token = token
             self._name = name
+            self._available.clear()
             return token
 
     def release(self, token):
@@ -33,8 +37,23 @@ class ActivityCoordinator(object):
                 return False
             self._token = None
             self._name = None
+            self._available.set()
             return True
 
     def active_name(self):
         with self._lock:
             return self._name
+
+    def wait_until_idle(self, timeout=None):
+        deadline = None if timeout is None else time.time() + timeout
+        while True:
+            with self._lock:
+                if self._token is None:
+                    return True
+            if deadline is None:
+                self._available.wait()
+            else:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._available.wait(remaining)

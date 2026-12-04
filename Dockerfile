@@ -22,6 +22,7 @@ COPY bridge/ ${APP_DIR}/bridge/
 COPY clients/ ${APP_DIR}/clients/
 COPY pepper/ ${APP_DIR}/pepper/
 COPY assets/ ${APP_DIR}/assets/
+COPY tests/ ${APP_DIR}/tests/
 COPY docker/entrypoint.sh /usr/local/bin/pepper-bridge-entrypoint
 
 EXPOSE 9999

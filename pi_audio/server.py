@@ -15,30 +15,41 @@ log = logging.getLogger("pi-audio")
 
 BIND_HOST = os.environ.get("AUDIO_BIND_HOST", "0.0.0.0")
 PORT = int(os.environ.get("AUDIO_PORT", "50005"))
-AUDIO_INPUT = os.environ.get("AUDIO_INPUT", "webcam").strip().lower()
+AUDIO_INPUT = os.environ.get("AUDIO_INPUT", "respeaker").strip().lower()
 DEVICE_OVERRIDE = os.environ.get("AUDIO_DEVICE", "").strip()
 SAMPLE_RATE = int(os.environ.get("SAMPLE_RATE", "16000"))
 CHUNK_SAMPLES = int(os.environ.get("CHUNK_SAMPLES", "512"))
 
-IS_USB = AUDIO_INPUT in ("webcam", "usb", "c270")
+if AUDIO_INPUT in ("respeaker", "xvf3800", "l16k2ch"):
+    MODE = "respeaker"
+elif AUDIO_INPUT in ("webcam", "usb", "c270"):
+    MODE = "webcam"
+else:
+    MODE = "i2s"
+
+# XVF3800 2ch firmware: 0 = Conference (Left), 1 = ASR (Right)
+RESPEAKER_CHANNEL = 1 if os.environ.get("RESPEAKER_CHANNEL", "1").strip() == "1" else 0
 
 _raw_gain = os.environ.get("MIC_GAIN", "").strip()
-MIC_GAIN = float(_raw_gain) if _raw_gain else (1.0 if IS_USB else 2.0)
+MIC_GAIN = float(_raw_gain) if _raw_gain else (2.0 if MODE == "i2s" else 1.0)
 
 _raw_skip = os.environ.get("SKIP_INITIAL_CHUNKS", "").strip()
-SKIP_INITIAL_CHUNKS = int(_raw_skip) if _raw_skip else (0 if IS_USB else 3)
+SKIP_INITIAL_CHUNKS = int(_raw_skip) if _raw_skip else (3 if MODE == "i2s" else 0)
 
 
 def detect_device():
     if DEVICE_OVERRIDE:
         return DEVICE_OVERRIDE
 
-    keywords = (
-        ("webcam", "c270", "usb audio", "usb")
-        if IS_USB
-        else ("adau7002", "googlevoi", "i2s")
-    )
-    fallback = "plughw:3,0" if IS_USB else "plughw:2,0"
+    if MODE == "respeaker":
+        keywords = ("respeaker", "xvf3800", "l16k2ch")
+        fallback = "plughw:3,0"
+    elif MODE == "webcam":
+        keywords = ("webcam", "c270", "usb audio", "usb")
+        fallback = "plughw:3,0"
+    else:
+        keywords = ("adau7002", "googlevoi", "i2s")
+        fallback = "plughw:2,0"
 
     try:
         output = subprocess.check_output(
@@ -53,7 +64,7 @@ def detect_device():
     except Exception as exc:
         log.warning("arecord -l failed (%s); falling back to %s", exc, fallback)
 
-    log.warning("No %s capture card matched; falling back to %s", AUDIO_INPUT, fallback)
+    log.warning("No %s capture card matched; falling back to %s", MODE, fallback)
     return fallback
 
 
@@ -69,8 +80,8 @@ def read_exact(stream, num_bytes):
     return b"".join(chunks)
 
 
-def _stream_usb(proc, conn):
-    raw_bytes_per_chunk = CHUNK_SAMPLES * 2  # 1 channel * 2 bytes (S16_LE)
+def _stream_webcam(proc, conn):
+    raw_bytes_per_chunk = CHUNK_SAMPLES * 2  # 1 ch * 2 bytes (S16_LE)
     fmt = f"<{CHUNK_SAMPLES}h"
     chunks_seen = 0
 
@@ -89,15 +100,37 @@ def _stream_usb(proc, conn):
             continue
 
         samples = struct.unpack(fmt, raw_bytes)
-        scaled = [
-            max(-32768, min(32767, int(s * MIC_GAIN)))
-            for s in samples
-        ]
+        scaled = [max(-32768, min(32767, int(s * MIC_GAIN))) for s in samples]
         conn.sendall(struct.pack(fmt, *scaled))
 
 
+def _stream_respeaker(proc, conn):
+    raw_bytes_per_chunk = CHUNK_SAMPLES * 4  # 2 ch * 2 bytes (S16_LE)
+    unpack_fmt = f"<{CHUNK_SAMPLES * 2}h"
+    pack_fmt = f"<{CHUNK_SAMPLES}h"
+    chunks_seen = 0
+
+    while True:
+        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
+        if len(raw_bytes) < raw_bytes_per_chunk:
+            log.warning("arecord stream ended early (rc=%s)", proc.poll())
+            break
+
+        chunks_seen += 1
+        if chunks_seen <= SKIP_INITIAL_CHUNKS:
+            continue
+
+        channel_samples = struct.unpack(unpack_fmt, raw_bytes)[RESPEAKER_CHANNEL::2]
+        if MIC_GAIN != 1.0:
+            channel_samples = [
+                max(-32768, min(32767, int(s * MIC_GAIN)))
+                for s in channel_samples
+            ]
+        conn.sendall(struct.pack(pack_fmt, *channel_samples))
+
+
 def _stream_i2s(proc, conn):
-    raw_bytes_per_chunk = CHUNK_SAMPLES * 8  # 2 channels * 4 bytes (S32_LE)
+    raw_bytes_per_chunk = CHUNK_SAMPLES * 8  # 2 ch * 4 bytes (S32_LE)
     unpack_fmt = f"<{CHUNK_SAMPLES * 2}i"
     pack_fmt = f"<{CHUNK_SAMPLES}h"
 
@@ -114,7 +147,6 @@ def _stream_i2s(proc, conn):
         raw_samples = struct.unpack(unpack_fmt, raw_bytes)
         pcm_samples = []
 
-        # Left channel only (even indices) to discard the unused Right slot
         for raw_val in raw_samples[0::2]:
             sample = raw_val / 65536.0
             filtered = sample - prev_raw + 0.995 * prev_filtered
@@ -136,7 +168,14 @@ def _stream_i2s(proc, conn):
 
 
 def stream_to_client(conn, addr, device):
-    if IS_USB:
+    if MODE == "respeaker":
+        cmd = [
+            "arecord", "-D", device,
+            "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "2",
+            "-t", "raw", "-q",
+        ]
+        bufsize = CHUNK_SAMPLES * 4
+    elif MODE == "webcam":
         cmd = [
             "arecord", "-D", device,
             "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "1",
@@ -151,15 +190,17 @@ def stream_to_client(conn, addr, device):
         ]
         bufsize = CHUNK_SAMPLES * 8
 
-    log.info("Client %s connected; starting %s capture on %s", addr, AUDIO_INPUT, device)
+    log.info("Client %s connected; starting %s capture on %s", addr, MODE, device)
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.settimeout(5.0)
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=bufsize)
 
     try:
-        if IS_USB:
-            _stream_usb(proc, conn)
+        if MODE == "respeaker":
+            _stream_respeaker(proc, conn)
+        elif MODE == "webcam":
+            _stream_webcam(proc, conn)
         else:
             _stream_i2s(proc, conn)
     except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError) as exc:
@@ -178,8 +219,14 @@ def stream_to_client(conn, addr, device):
 def main():
     device = detect_device()
     log.info(
-        "Listening on %s:%d (mode=%s, device=%s, rate=%d Hz, gain=%.1f)",
-        BIND_HOST, PORT, AUDIO_INPUT, device, SAMPLE_RATE, MIC_GAIN,
+        "Listening on %s:%d (mode=%s, device=%s, rate=%d Hz, gain=%.1f%s)",
+        BIND_HOST,
+        PORT,
+        MODE,
+        device,
+        SAMPLE_RATE,
+        MIC_GAIN,
+        f", ch={RESPEAKER_CHANNEL}" if MODE == "respeaker" else "",
     )
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

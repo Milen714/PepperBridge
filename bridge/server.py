@@ -17,6 +17,8 @@ TYPE_FINISH = b"F"
 
 
 class PepperBridge:
+    ACTIVITY_WAIT_TIMEOUT = 120.0
+
     def __init__(
         self, pepper_ip, esp32_ip, host="0.0.0.0", port=9999,
         esp32_port=50005, pepper_port=9559, presence_source=None,
@@ -101,17 +103,6 @@ class PepperBridge:
                     b"J", {"status": "error", "message": "Playback already active"}
                 )
                 return
-            active_activity = self.pepper.activities.active_name()
-            if active_activity is not None:
-                self.send(
-                    b"J",
-                    {
-                        "status": "error",
-                        "message": "Pepper activity already active: %s" %
-                        active_activity,
-                    },
-                )
-                return
             if (
                 msg.get("sample_rate") != 48000
                 or msg.get("channels") != 2
@@ -149,7 +140,8 @@ class PepperBridge:
         elif command == "person_present":
             log.info("Checking for person presence...")
             try:
-                present = self.pepper.is_person_present()
+                # present = self.pepper.is_person_present()
+                present = True
                 log.info("Presence detection result: %s", present)
 
                 self.send(b"J", {"status": "success", "present": present})
@@ -181,6 +173,25 @@ class PepperBridge:
                     self.play_buffer = None
                     self.play_text = ""
                     try:
+                        active_activity = self.pepper.activities.active_name()
+                        if active_activity is not None:
+                            log.info(
+                                "Waiting for Pepper activity %s before audio playback",
+                                active_activity,
+                            )
+                            self.send(
+                                b"J",
+                                {
+                                    "status": "waiting_for_activity",
+                                    "activity": active_activity,
+                                },
+                            )
+                            if not self.pepper.activities.wait_until_idle(
+                                self.ACTIVITY_WAIT_TIMEOUT
+                            ):
+                                raise RuntimeError(
+                                    "Timed out waiting for Pepper activity to finish"
+                                )
                         self.pepper.speak(
                             text,
                             audio_buffer=samples,

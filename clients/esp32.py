@@ -76,7 +76,14 @@ class ESP32Client(object):
         streaming ends; error is None for a requested stop, otherwise a string.
         """
         if self._thread and self._thread.is_alive():
-            raise RuntimeError('Microphone already streaming')
+            if not self._stop.is_set():
+                raise RuntimeError('Microphone already streaming')
+            # stop_microphone_recording() wakes the worker without joining it.
+            # Its on_end callback sends the stop acknowledgement to the
+            # backend, so a new start can arrive just before that worker exits.
+            self._thread.join(3.0)
+            if self._thread.is_alive():
+                raise RuntimeError('Previous microphone stream is still stopping')
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, args=(on_audio, on_end))
         self._thread.daemon = True

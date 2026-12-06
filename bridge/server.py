@@ -68,20 +68,28 @@ class PepperBridge:
 
     def on_microphone_end(self, error):
         try:
-            self.send(b"E", {"event": "recording_stopped", "error": error})
+            self.pepper.set_led_state("idle")
+        except Exception:
+            log.exception("Could not reset Pepper LEDs after microphone recording")
+        try:
+            self.send(
+                b"E",
+                {"event": "pepper_recording_stopped", "error": error},
+            )
         except Exception:
             log.exception("Cannot deliver microphone completion")
 
 
     def command(self, msg):
         command = msg.get("command")
-        if command == "record":
+        if command == "start_pepper_recording":
+            log.info("Starting Pepper microphone recording")
             self.pepper.set_led_state("listening")
             # Reply before audio starts, so the backend knows what follows.
             self.send(
                 b"J",
                 {
-                    "status": "recording_started",
+                    "status": "pepper_recording_started",
                     "sample_rate": 16000,
                     "channels": 1,
                     "format": "s16le",
@@ -92,10 +100,17 @@ class PepperBridge:
                     self.on_microphone_audio, self.on_microphone_end
                 )
             except Exception as exc:
-                self.send(b"E", {"event": "recording_stopped", "error": str(exc)})
+                self.send(
+                    b"E",
+                    {
+                        "event": "pepper_recording_stopped",
+                        "error": str(exc),
+                    },
+                )
                 self.pepper.set_led_state("idle")
-        elif command == "stop_recording":
-            # Do NOT block main reader; on_end sends the recording_stopped event.
+        elif command == "stop_pepper_recording":
+            # Do NOT block the main reader; on_end sends the Pepper stop event.
+            log.info("Stopping Pepper microphone recording")
             self.audio_client.stop_microphone_recording()
         elif command == "stream_audio":
             if self.play_buffer is not None:

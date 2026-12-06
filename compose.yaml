@@ -12,6 +12,7 @@ services:
     restart: unless-stopped
     devices:
       - "/dev/snd:/dev/snd"
+      - "${PRESENCE_DEVICE:-/dev/ttyAMA0}:${PRESENCE_SERIAL_PORT:-/dev/ttyAMA0}"
     group_add:
       - "audio"
     volumes:
@@ -23,6 +24,10 @@ services:
       SAMPLE_RATE: 16000
       CHUNK_SAMPLES: 512
       MIC_GAIN: ${MIC_GAIN:-}
+      PRESENCE_PORT: ${PRESENCE_PORT:-50006}
+      PRESENCE_SERIAL_PORT: ${PRESENCE_SERIAL_PORT:-/dev/ttyAMA0}
+      PRESENCE_MAX_DISTANCE_CM: ${PRESENCE_MAX_DISTANCE_CM:-180}
+      PRESENCE_HOLD_TIME_SEC: ${PRESENCE_HOLD_TIME_SEC:-2.0}
   pepper-bridge:
     platform: linux/amd64
     build: .
@@ -39,11 +44,10 @@ services:
     environment:
       PEPPER_IP: ${PEPPER_IP:-192.168.1.122}
       PEPPER_PORT: ${PEPPER_PORT:-9559}
-      ESP32_IP: ${ESP32_IP:-192.168.1.150}
-      ESP32_PORT: ${ESP32_PORT:-50005}
-      PRESENCE_SOURCE: ${PRESENCE_SOURCE:-esp32}
+      PRESENCE_SOURCE: ${PRESENCE_SOURCE:-ld2410}
       AUDIO_HOST: ${AUDIO_HOST:-pi-audio}
       AUDIO_PORT: ${AUDIO_PORT:-50005}
+      PRESENCE_PORT: ${PRESENCE_PORT:-50006}
       RESPEAKER_CHANNEL: ${RESPEAKER_CHANNEL:-0}
       PEPPER_LEDS_ENABLED: ${PEPPER_LEDS_ENABLED:-true}
       BRIDGE_HOST: ${BRIDGE_HOST:-0.0.0.0}

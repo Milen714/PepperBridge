@@ -1,11 +1,11 @@
-# Python 2.7 NAOqi host. One backend TCP socket, separate ESP32 TCP client.
+# Python 2.7 NAOqi host. One backend socket and a Pi audio service client.
 import logging
 import os
 import socket
 import threading
 
 from bridge.protocol import decode_json, recv_frame, send_frame
-from clients.esp32 import ESP32Client
+from clients.pi_audio import PiAudioClient
 from pepper.controller import PepperController
 
 logging.basicConfig(level=logging.INFO)
@@ -20,18 +20,19 @@ class PepperBridge:
     ACTIVITY_WAIT_TIMEOUT = 120.0
 
     def __init__(
-        self, pepper_ip, esp32_ip, host="0.0.0.0", port=9999,
-        esp32_port=50005, pepper_port=9559, presence_source=None,
-        audio_host="pi-audio", audio_port=50005
+        self, pepper_ip, host="0.0.0.0", port=9999,
+        pepper_port=9559, presence_source="ld2410",
+        audio_host="pi-audio", audio_port=50005, presence_port=50006
     ):
-        self.esp32 = ESP32Client(esp32_ip, esp32_port)
         if presence_source is None:
-            presence_source = os.environ.get("PRESENCE_SOURCE", "esp32")
+            presence_source = os.environ.get("PRESENCE_SOURCE", "ld2410")
+        self.audio_client = PiAudioClient(
+            audio_host, audio_port, presence_port=presence_port
+        )
         self.pepper = PepperController(
             pepper_ip, pepper_port, presence_source=presence_source,
-            radar_client=self.esp32
+            radar_client=self.audio_client
         )
-        self.audio_client = None
         self.host, self.port = host, int(port)
         self.server = None
         self.client = None
@@ -42,16 +43,6 @@ class PepperBridge:
 
         self._closed = False
         self._close_lock = threading.Lock()
-        self.init_audio_host(audio_host, audio_port, esp32_ip)
-
-    def init_audio_host(self, audio_host, audio_port, esp32_ip):
-        audio_host = (audio_host or "").strip()
-        audio_port = int(audio_port)
-
-        if audio_host and audio_host != esp32_ip:
-            self.audio_client = ESP32Client(audio_host, audio_port)
-        else:
-            self.audio_client = self.esp32
 
     def send(self, kind, payload):
         with self.write_lock:
@@ -153,10 +144,9 @@ class PepperBridge:
                 self.send(b"J", {"status": "error", "message": str(exc)})
 
         elif command == "person_present":
-            log.info("Checking for person presence...")
+            log.info("Checking person presence...")
             try:
-                # present = self.pepper.is_person_present()
-                present = True
+                present = self.pepper.is_person_present()
                 log.info("Presence detection result: %s", present)
 
                 self.send(b"J", {"status": "success", "present": present})
@@ -258,12 +248,10 @@ class PepperBridge:
             if self._closed:
                 return
             self._closed = True
-        for audio_client in (self.audio_client, self.esp32):
-            if audio_client is not None:
-                try:
-                    audio_client.stop()
-                except Exception:
-                    log.exception("Failed to stop ESP32 client")
+        try:
+            self.audio_client.stop()
+        except Exception:
+            log.exception("Failed to stop Pi audio client")
         client = self.client
         if client is not None:
             try:

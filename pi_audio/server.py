@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import re
 import signal
@@ -6,6 +7,10 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from presence_sensor import PresenceSensor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,6 +40,28 @@ MIC_GAIN = float(_raw_gain) if _raw_gain else (2.0 if MODE == "i2s" else 1.0)
 
 _raw_skip = os.environ.get("SKIP_INITIAL_CHUNKS", "").strip()
 SKIP_INITIAL_CHUNKS = int(_raw_skip) if _raw_skip else (3 if MODE == "i2s" else 0)
+PRESENCE_PORT = int(os.environ.get("PRESENCE_PORT", "50006"))
+
+
+class PresenceHandler(BaseHTTPRequestHandler):
+    sensor = None
+
+    def do_GET(self):
+        if self.path != "/presence":
+            self.send_error(404)
+            return
+        payload = json.dumps({
+            "present": self.sensor.is_present,
+            "available": self.sensor.available,
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, fmt, *args):
+        log.info("Presence API: " + fmt, *args)
 
 
 def detect_device():
@@ -229,6 +256,21 @@ def main():
         f", ch={RESPEAKER_CHANNEL}" if MODE == "respeaker" else "",
     )
 
+    presence_sensor = PresenceSensor(
+        port=os.environ.get("PRESENCE_SERIAL_PORT", "/dev/ttyAMA0"),
+        max_distance_cm=int(os.environ.get("PRESENCE_MAX_DISTANCE_CM", "180")),
+        hold_time_sec=float(os.environ.get("PRESENCE_HOLD_TIME_SEC", "2.0")),
+    ).start()
+    PresenceHandler.sensor = presence_sensor
+    presence_server = ThreadingHTTPServer((BIND_HOST, PRESENCE_PORT), PresenceHandler)
+    presence_thread = threading.Thread(
+        target=presence_server.serve_forever,
+        name="presence-http",
+        daemon=True,
+    )
+    presence_thread.start()
+    log.info("LD2410 presence API listening on %s:%d", BIND_HOST, PRESENCE_PORT)
+
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, PORT))
@@ -236,6 +278,8 @@ def main():
 
     def _handle_sigterm(signum, frame):
         srv.close()
+        presence_server.shutdown()
+        presence_sensor.stop()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -249,6 +293,9 @@ def main():
         pass
     finally:
         srv.close()
+        presence_server.shutdown()
+        presence_server.server_close()
+        presence_sensor.stop()
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ the runtime image.
 
 ## Build and run
 
-Copy `.env.example` to `.env`, set `PEPPER_IP` and `ESP32_IP`, then run:
+Copy `.env.example` to `.env`, set `PEPPER_IP`, then run:
 
 ```sh
 docker compose up --build
@@ -94,8 +94,13 @@ use the optional override:
 docker compose -f compose.yaml -f compose.dev.yaml up --build
 ```
 
-The Pi audio service retains its `/dev/snd` device access, audio group,
-`pi_audio/server.py` mount, restart policy, port, sample rate, and chunk size.
+The Python 3.11 Pi audio service retains its `/dev/snd` device access, audio
+group, `pi_audio/server.py` mount, restart policy, audio port, sample rate,
+and chunk size. It also reads the LD2410 over the configured serial device and
+serves presence status to the bridge on `PRESENCE_PORT` (default 50006).
+Compose maps `PRESENCE_DEVICE` (default `/dev/ttyAMA0`) into the container.
+`PRESENCE_MAX_DISTANCE_CM` and `PRESENCE_HOLD_TIME_SEC` tune detection range
+and the short hold period used to avoid presence flicker.
 To align defaults, `AUDIO_INPUT` now falls back to `webcam`, matching the
 checked-in example; set it to `i2s` for the INMP441 input. `AUDIO_DEVICE` and
 `MIC_GAIN` remain configurable through `.env`.
@@ -111,15 +116,14 @@ sudo docker run --rm --platform linux/amd64 debian:bookworm-slim /bin/echo amd64
 
 The bridge binds to `BRIDGE_HOST` and `BRIDGE_PORT` (defaults
 `0.0.0.0:9999`). Compose publishes the same configured port. Pepper address and
-port use `PEPPER_IP` and `PEPPER_PORT`; the ESP32 uses `ESP32_IP` and
-`ESP32_PORT`. The bridge connects to the Pi audio service through
-`AUDIO_HOST` and `AUDIO_PORT`. Set `PEPPER_LEDS_ENABLED=false` for a virtual
-robot without LED hardware.
+port use `PEPPER_IP` and `PEPPER_PORT`. The bridge connects to the Pi audio and
+presence service through `AUDIO_HOST`, `AUDIO_PORT`, and `PRESENCE_PORT`. Set
+`PEPPER_LEDS_ENABLED=false` for a virtual robot without LED hardware.
 
-`PRESENCE_SOURCE` must be `esp32` or `pepper`. The default `esp32` reads
-the radar `inRange` field; `pepper` uses PeoplePerception values from
-`ALMemory`. Startup rejects any other value, and sensor errors are returned as
-command errors rather than reported as absence.
+`PRESENCE_SOURCE` must be `ld2410` or `pepper`. The default `ld2410` reads the
+Pi-attached sensor; `pepper` uses PeoplePerception values from `ALMemory`.
+Startup rejects any other value, and sensor errors are returned as command
+errors rather than reported as absence.
 
 Stop the services with `docker compose down`.
 

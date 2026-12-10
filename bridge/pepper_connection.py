@@ -17,6 +17,7 @@ class PepperConnection(object):
         self._attempt = None
         self._controller = None
         self._failure = None
+        self._last_error = None
         self._worker = None
 
     @property
@@ -25,6 +26,17 @@ class PepperConnection(object):
             if self._failure is None and not self._stop.is_set():
                 return self._controller
             return None
+
+    def health_status(self):
+        with self._changed:
+            if (
+                self._controller is not None
+                and self._failure is None
+                and not self._stop.is_set()
+            ):
+                return True, None
+            reason = self._failure or self._last_error or "Pepper is unavailable"
+            return False, reason
 
     def start(self):
         with self._changed:
@@ -45,6 +57,7 @@ class PepperConnection(object):
         with self._changed:
             if attempt is self._attempt and self._failure is None:
                 self._failure = reason or "NAOqi session disconnected"
+                self._last_error = self._failure
                 self._changed.notify_all()
 
     def _monitor(self, controller):
@@ -78,6 +91,7 @@ class PepperConnection(object):
                 with self._changed:
                     if self._failure is None and not self._stop.is_set():
                         self._controller = controller
+                        self._last_error = None
                         published = True
                         log.info("Pepper connected")
                 self._monitor(controller)

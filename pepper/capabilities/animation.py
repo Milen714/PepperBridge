@@ -29,7 +29,18 @@ class AnimationCapability(object):
             if self._closed:
                 raise RuntimeError("Animation capability is closed")
             if self._operation is not None:
-                raise RuntimeError("Gesture already in progress")
+                return {
+                    "status": "busy",
+                    "action": action,
+                    "message": "Gesture already in progress",
+                }
+            active = self.coordinator.active_name()
+            if active is not None:
+                return {
+                    "status": "busy",
+                    "action": action,
+                    "message": "Cannot start animation while %s is active" % active,
+                }
             token = self.coordinator.acquire("animation")
             index = self._indices.get(action, 0)
             animation = variants[index % len(variants)]

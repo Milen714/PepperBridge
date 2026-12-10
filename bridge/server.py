@@ -136,6 +136,18 @@ class PepperBridge(object):
 
     def command(self, msg):
         command = msg.get("command")
+        if command == "health":
+            robot_available, reason = self.connection.health_status()
+            self.send(
+                TYPE_JSON,
+                {
+                    "status": "success",
+                    "bridge_ok": True,
+                    "robot_available": robot_available,
+                    "reason": reason,
+                },
+            )
+            return
         if command == "start_pepper_recording":
             log.info("Starting Pepper microphone recording")
             client = self.client

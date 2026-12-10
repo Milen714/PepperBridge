@@ -8,6 +8,7 @@ from bridge.pepper_connection import PepperConnection
 from bridge.protocol import decode_json, recv_frame, send_frame
 from bridge.server import PepperBridge
 from pepper.activity import ActivityCoordinator
+from pepper.capabilities.animation import AnimationCapability
 
 
 def wait_until(predicate):
@@ -285,6 +286,70 @@ class BridgeOutageTest(unittest.TestCase):
         time.sleep(0.15)
         self.assertEqual(len(self.attempts), attempt_count)
         self.assertFalse(self.bridge.connection._worker.is_alive())
+
+    def test_health_command_reports_bridge_and_robot_transitions(self):
+        self.start_bridge()
+        wait_until(lambda: bool(self.attempts))
+        offline_health = self.command("health")
+        self.assertEqual(offline_health["status"], "success")
+        self.assertTrue(offline_health["bridge_ok"])
+        self.assertFalse(offline_health["robot_available"])
+        self.assertTrue(offline_health["reason"])
+
+        self.robot_available.set()
+        wait_until(lambda: self.bridge.pepper_active)
+        online_health = self.command("health")
+        self.assertEqual(
+            online_health,
+            {
+                "status": "success",
+                "bridge_ok": True,
+                "robot_available": True,
+                "reason": None,
+            },
+        )
+
+        controller = self.controllers[0]
+        self.robot_available.clear()
+        controller.on_connection_lost("Network down")
+        wait_until(lambda: not self.bridge.pepper_active)
+        lost_health = self.command("health")
+        self.assertEqual(lost_health["status"], "success")
+        self.assertTrue(lost_health["bridge_ok"])
+        self.assertFalse(lost_health["robot_available"])
+        self.assertIn("Network down", lost_health["reason"])
+
+        self.robot_available.set()
+        wait_until(lambda: self.bridge.pepper_active)
+        recovered_health = self.command("health")
+        self.assertTrue(recovered_health["robot_available"])
+        self.assertIsNone(recovered_health["reason"])
+
+    def test_animation_execute_is_non_blocking_and_returns_busy_when_overlapping(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingPlayer(object):
+            def run(self, animation):
+                started.set()
+                release.wait(3.0)
+
+        coordinator = ActivityCoordinator()
+        capability = AnimationCapability(BlockingPlayer(), coordinator)
+        try:
+            first = capability.execute("think")
+            self.assertEqual(first["status"], "success")
+            self.assertEqual(first["execution"], "started")
+            self.assertTrue(started.wait(1.0))
+
+            second = capability.execute("explain")
+            self.assertEqual(second["status"], "busy")
+        finally:
+            release.set()
+        self.assertTrue(coordinator.wait_until_idle(2.0))
+        third = capability.execute("explain")
+        self.assertEqual(third["status"], "success")
+        self.assertTrue(coordinator.wait_until_idle(2.0))
 
 
 if __name__ == "__main__":

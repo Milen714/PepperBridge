@@ -50,10 +50,12 @@ class PresenceHandler(BaseHTTPRequestHandler):
         if self.path != "/presence":
             self.send_error(404)
             return
-        payload = json.dumps({
-            "present": self.sensor.is_present,
-            "available": self.sensor.available,
-        }).encode("utf-8")
+        payload = json.dumps(
+            {
+                "present": self.sensor.is_present,
+                "available": self.sensor.available,
+            }
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -150,8 +152,7 @@ def _stream_respeaker(proc, conn):
         channel_samples = struct.unpack(unpack_fmt, raw_bytes)[RESPEAKER_CHANNEL::2]
         if MIC_GAIN != 1.0:
             channel_samples = [
-                max(-32768, min(32767, int(s * MIC_GAIN)))
-                for s in channel_samples
+                max(-32768, min(32767, int(s * MIC_GAIN))) for s in channel_samples
             ]
         conn.sendall(struct.pack(pack_fmt, *channel_samples))
 
@@ -197,23 +198,50 @@ def _stream_i2s(proc, conn):
 def stream_to_client(conn, addr, device):
     if MODE == "respeaker":
         cmd = [
-            "arecord", "-D", device,
-            "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "2",
-            "-t", "raw", "-q",
+            "arecord",
+            "-D",
+            device,
+            "-f",
+            "S16_LE",
+            "-r",
+            str(SAMPLE_RATE),
+            "-c",
+            "2",
+            "-t",
+            "raw",
+            "-q",
         ]
         bufsize = CHUNK_SAMPLES * 4
     elif MODE == "webcam":
         cmd = [
-            "arecord", "-D", device,
-            "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "1",
-            "-t", "raw", "-q",
+            "arecord",
+            "-D",
+            device,
+            "-f",
+            "S16_LE",
+            "-r",
+            str(SAMPLE_RATE),
+            "-c",
+            "1",
+            "-t",
+            "raw",
+            "-q",
         ]
         bufsize = CHUNK_SAMPLES * 2
     else:
         cmd = [
-            "arecord", "-D", device,
-            "-f", "S32_LE", "-r", str(SAMPLE_RATE), "-c", "2",
-            "-t", "raw", "-q",
+            "arecord",
+            "-D",
+            device,
+            "-f",
+            "S32_LE",
+            "-r",
+            str(SAMPLE_RATE),
+            "-c",
+            "2",
+            "-t",
+            "raw",
+            "-q",
         ]
         bufsize = CHUNK_SAMPLES * 8
 

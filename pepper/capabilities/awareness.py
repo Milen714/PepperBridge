@@ -18,11 +18,13 @@ class AwarenessCapability(object):
     def stop_looking_at_user(self):
         self.awareness.stopAwareness()
 
-    def close(self):
+    def close(self, connected=True):
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
+        if not connected:
+            return
         try:
             self.stop_looking_at_user()
         except Exception:

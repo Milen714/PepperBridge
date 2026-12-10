@@ -2,6 +2,8 @@ import logging
 import threading
 import time
 
+from pepper.services import PepperConnectionError, is_connection_error
+
 log = logging.getLogger(__name__)
 
 
@@ -31,19 +33,21 @@ class SpeechCapability(object):
         activity = "animated speech with PCM" if audio_buffer else "animated speech"
         operation = self._begin(activity)
         task_id = None
+        awareness_started = False
         try:
             self.motion.wakeUp()
             self._raise_if_cancelled(operation)
             self.posture.goToPosture("StandInit", 0.4)
             self._raise_if_cancelled(operation)
             self.awareness.start_looking_at_user()
+            awareness_started = True
             self._raise_if_cancelled(operation)
             self.tts.setVolume(0.0)
             self.animated_speech.setBodyLanguageMode(2)
             self.speaking_movement.setEnabled(True)
             if not isinstance(text, unicode):
                 text = text.decode("utf-8")
-            task_id = self.animated_speech.post.say(text.encode("utf-8"))
+            task_id = self.animated_speech.pCall("say", text.encode("utf-8"))
             if not task_id:
                 task_id = None
                 raise RuntimeError("NAOqi did not start the speech task")
@@ -56,18 +60,23 @@ class SpeechCapability(object):
             if wait_for_completion:
                 operation["done"].wait()
                 if operation["error"]:
-                    raise RuntimeError(operation["error"])
-        except Exception:
+                    raise operation["error"]
+        except Exception as exc:
             log.exception("Pepper speech failed")
-            if task_id is not None:
-                self._stop_task(task_id, "speech startup failed")
-            self._wait_for_pcm_drain(operation)
-            try:
-                self.awareness.stop_looking_at_user()
-            except Exception:
-                log.exception("Failed to stop awareness after speech error")
+            if not is_connection_error(exc) and not operation["cancel"].is_set():
+                if task_id is not None:
+                    self._stop_task(task_id, "speech startup failed")
+                self._wait_for_pcm_drain(operation)
+                if awareness_started:
+                    self._stop_awareness_after_error()
             self._finish(operation)
             raise
+
+    def _stop_awareness_after_error(self):
+        try:
+            self.awareness.stop_looking_at_user()
+        except Exception:
+            log.exception("Failed to stop awareness after speech error")
 
     def play_raw_audio_buffer(self, raw_bytes):
         if not raw_bytes:
@@ -76,9 +85,10 @@ class SpeechCapability(object):
         try:
             self._submit_buffer(operation, raw_bytes)
             self._start_monitor(operation)
-        except Exception:
+        except Exception as exc:
             log.exception("Failed to play PCM through Pepper")
-            self._wait_for_pcm_drain(operation)
+            if not is_connection_error(exc):
+                self._wait_for_pcm_drain(operation)
             self._finish(operation)
             raise
 
@@ -106,6 +116,7 @@ class SpeechCapability(object):
     def _send_raw_audio(self, operation, raw_bytes):
         log.info("Submitting raw PCM buffer to Pepper (%s bytes)", len(raw_bytes))
         for offset in range(0, len(raw_bytes), self.CHUNK_BYTES):
+            self._raise_if_cancelled(operation)
             byte_chunk = raw_bytes[offset:offset + self.CHUNK_BYTES]
             frames = len(byte_chunk) // self.BYTES_PER_FRAME
             self.audio.sendRemoteBufferToOutput(int(frames), str(byte_chunk))
@@ -120,6 +131,8 @@ class SpeechCapability(object):
 
     def _raise_if_cancelled(self, operation):
         if operation["cancel"].is_set():
+            if operation["error"] is not None:
+                raise operation["error"]
             raise RuntimeError("Speech operation was cancelled during shutdown")
 
     def _wait_for_pcm_drain(self, operation):
@@ -155,9 +168,14 @@ class SpeechCapability(object):
                 operation["cancel"].wait(0.1)
             log.info("Pepper activity cancelled: %s", operation["name"])
         except Exception as exc:
-            operation["error"] = str(exc)
+            with self._lock:
+                if operation["error"] is None:
+                    operation["error"] = exc
             log.exception("Pepper activity failed: %s", operation["name"])
-            if task_id is not None:
+            if (
+                task_id is not None and not is_connection_error(exc)
+                and not operation["cancel"].is_set()
+            ):
                 self._stop_task(task_id, "speech task failed")
         finally:
             self._finish(operation)
@@ -180,7 +198,7 @@ class SpeechCapability(object):
         self.coordinator.release(operation["token"])
         operation["done"].set()
 
-    def close(self):
+    def close(self, connected=True):
         with self._lock:
             if self._closed:
                 return
@@ -188,13 +206,15 @@ class SpeechCapability(object):
             operation = self._operation
             if operation is None:
                 return
+            if not connected and operation["error"] is None:
+                operation["error"] = PepperConnectionError("Pepper disconnected during speech")
             operation["cancel"].set()
             task_id = operation["task_id"]
             worker = operation["worker"]
-        if task_id is not None:
+        if connected and task_id is not None:
             self._stop_task(task_id, "bridge shutdown")
-        if worker is not None and worker.is_alive():
-            worker.join(3.0)
+        if connected and worker is not None and worker.is_alive():
+            worker.join(1.0)
             if worker.is_alive():
                 log.warning("Speech worker did not stop before shutdown")
         self._finish(operation)

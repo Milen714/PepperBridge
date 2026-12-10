@@ -9,6 +9,11 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("PepperBridge")
 
 
+def interrupt(signum, frame):
+    # Unwind the socket loop before taking the bridge's shutdown locks.
+    raise SystemExit(0)
+
+
 def main():
     bridge = PepperBridge(
         pepper_ip=os.environ.get("PEPPER_IP", "192.168.1.122"),
@@ -20,8 +25,8 @@ def main():
         audio_port=int(os.environ.get("AUDIO_PORT", "50005")),
         presence_port=int(os.environ.get("PRESENCE_PORT", "50006")),
     )
-    signal.signal(signal.SIGTERM, lambda signum, frame: bridge.close())
-    signal.signal(signal.SIGINT, lambda signum, frame: bridge.close())
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
     try:
         bridge.start()
     except (KeyboardInterrupt, SystemExit):

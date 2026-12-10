@@ -107,7 +107,7 @@ class AnimationCapability(object):
                 self._operation = None
             self.coordinator.release(token)
 
-    def close(self):
+    def close(self, connected=True):
         with self._lock:
             if self._closed:
                 return
@@ -118,6 +118,8 @@ class AnimationCapability(object):
             operation["cancel"].set()
             worker = operation["worker"]
             animation = operation["animation"]
+        if not connected:
+            return
         if self.behavior_manager is not None:
             try:
                 self.behavior_manager.stopBehavior(animation)
@@ -130,6 +132,6 @@ class AnimationCapability(object):
                 animation,
             )
         if worker is not None and worker.is_alive():
-            worker.join(3.0)
+            worker.join(1.0)
             if worker.is_alive():
                 log.warning("Animation monitor did not stop before shutdown")

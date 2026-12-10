@@ -26,6 +26,8 @@ class LedCapability(object):
         if state not in self.STATES:
             raise ValueError("Invalid LED state: {}".format(state))
         with self._lock:
+            if self._closed:
+                return
             self._state = state
         if not self.enabled:
             return
@@ -46,14 +48,14 @@ class LedCapability(object):
         except Exception:
             log.exception("Failed to set LED state")
 
-    def close(self):
+    def close(self, connected=True):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
         if self.ear_animator is not None:
-            self.ear_animator.close()
-        if self.enabled:
+            self.ear_animator.close(connected=connected)
+        if connected and self.enabled:
             try:
                 self.leds.off("FaceLeds")
             except Exception:

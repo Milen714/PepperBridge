@@ -148,7 +148,7 @@ class AudioCapability(object):
             self.leds.set_state("idle")
             log.info("Pepper audio activity %s", reason)
 
-    def close(self):
+    def close(self, connected=True):
         with self._lock:
             if self._closed:
                 return
@@ -169,4 +169,5 @@ class AudioCapability(object):
             pending_stop.set()
         self.coordinator.release(active_token)
         self.coordinator.release(pending_token)
-        self.leds.set_state("idle")
+        if connected:
+            self.leds.set_state("idle")

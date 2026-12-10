@@ -26,9 +26,15 @@ class EarLedAnimator(object):
         self._close_lock = threading.Lock()
         self._closed = False
 
-        # Both ears share the same angular positions.
-        # Each custom group controls 1 LED per ear.
+        self._thread = threading.Thread(target=self._animate)
+        self._thread.daemon = True
+        self._thread.start()
+
+    def _create_groups(self):
+        # Each custom group controls one LED at the same angle on each ear.
         for i in range(10):
+            if self._stop.is_set():
+                return
             degrees = i * 36
             names = [
                 "Ears/Led/Left/{}Deg/Actuator/Value".format(degrees),
@@ -38,12 +44,6 @@ class EarLedAnimator(object):
                 "CompanionEarPair{}".format(i),
                 names
             )
-
-        self._thread = threading.Thread(
-            target=self._animate
-        )
-        self._thread.daemon = True
-        self._thread.start()
 
     def set_state(self, state):
         if state not in self.STATES:
@@ -59,6 +59,12 @@ class EarLedAnimator(object):
             return self._state
 
     def _animate(self):
+        try:
+            self._create_groups()
+        except Exception:
+            if not self._stop.is_set():
+                log.exception("Could not initialize ear LED groups")
+            return
         previous_state = None
         step = 0
 
@@ -146,13 +152,15 @@ class EarLedAnimator(object):
 
             self._stop.wait(delay)
 
-    def close(self):
+    def close(self, connected=True):
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
         self._stop.set()
-        self._thread.join(3.0)
+        if not connected:
+            return
+        self._thread.join(1.0)
 
         if not self._thread.is_alive():
             try:

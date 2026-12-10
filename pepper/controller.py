@@ -21,13 +21,22 @@ class PepperController(object):
     ANIMATIONS = ANIMATIONS
 
     def __init__(self, ip, port=9559, presence_source="pepper",
-                 radar_client=None, leds_enabled=None):
+                 radar_client=None, leds_enabled=None, on_connection_lost=None):
         self.ip = ip
         self.port = int(port)
         presence_source = PresenceCapability.validate_source(presence_source)
         self._closed = False
         self._close_lock = threading.Lock()
-        self.services = PepperServices(ip, self.port, leds_enabled)
+        self.services = PepperServices(
+            ip, self.port, leds_enabled, on_connection_lost=on_connection_lost
+        )
+        try:
+            self._initialize_capabilities(presence_source, radar_client)
+        except Exception:
+            self.services.close()
+            raise
+
+    def _initialize_capabilities(self, presence_source, radar_client):
         self.presence = PresenceCapability(
             source=presence_source,
             memory=self.services.get("memory"),
@@ -100,18 +109,41 @@ class PepperController(object):
     def stop(self):
         return self.close()
 
-    def close(self):
+    def check_connection(self):
+        self.services.check_connection()
+
+    def _begin_close(self):
         with self._close_lock:
             if self._closed:
-                return
+                return False
             self._closed = True
-        # Each component tolerates partially completed work and close is safe to repeat.
-        self.audio.close()
-        self.animation.close()
-        self.speech.close()
-        self.awareness.close()
-        self.leds.close()
+            return True
+
+    def abort_connection(self):
+        if not self._begin_close():
+            return
+        self.activities.close()
+        self.speech.close(connected=False)
+        self.animation.close(connected=False)
+        self.awareness.close(connected=False)
+        self.leds.close(connected=False)
+        self.services.close()
+        self.audio.close(connected=False)
+
+    def close(self):
+        if not self._begin_close():
+            return
+        self.services.begin_shutdown()
+        self.activities.close()
         try:
-            self.services.get("motion").rest()
-        except Exception:
-            log.exception("Failed to rest Pepper during shutdown")
+            self.audio.close()
+            self.animation.close()
+            self.speech.close()
+            self.awareness.close()
+            self.leds.close()
+            try:
+                self.services.get("motion").rest()
+            except Exception:
+                log.exception("Failed to rest Pepper during shutdown")
+        finally:
+            self.services.close()

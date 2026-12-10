@@ -3,10 +3,14 @@ import logging
 import os
 import socket
 import threading
+from functools import partial
 
+from bridge.pepper_connection import PepperConnection
 from bridge.protocol import decode_json, recv_frame, send_frame
 from clients.pi_audio import PiAudioClient
+from pepper.capabilities.presence import PresenceCapability
 from pepper.controller import PepperController
+from pepper.services import is_connection_error
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("PepperBridge")
@@ -14,10 +18,16 @@ log = logging.getLogger("PepperBridge")
 TYPE_JSON = b"J"
 TYPE_PCM = b"P"
 TYPE_FINISH = b"F"
+PEPPER_UNAVAILABLE = {
+    "status": "warning",
+    "code": "pepper_unavailable",
+    "message": "Pepper is unavailable. Try again shortly.",
+}
 
 
-class PepperBridge:
+class PepperBridge(object):
     ACTIVITY_WAIT_TIMEOUT = 120.0
+    MAX_PLAY_BYTES = 32 * 1024 * 1024
 
     def __init__(
         self, pepper_ip, host="0.0.0.0", port=9999,
@@ -26,59 +36,112 @@ class PepperBridge:
     ):
         if presence_source is None:
             presence_source = os.environ.get("PRESENCE_SOURCE", "ld2410")
+        self.presence_source = PresenceCapability.validate_source(presence_source)
         self.audio_client = PiAudioClient(
             audio_host, audio_port, presence_port=presence_port
         )
-        self.pepper = PepperController(
-            pepper_ip, pepper_port, presence_source=presence_source,
-            radar_client=self.audio_client
-        )
+        self.connection = PepperConnection(partial(
+            PepperController, pepper_ip, int(pepper_port),
+            presence_source=self.presence_source, radar_client=self.audio_client,
+        ))
         self.host, self.port = host, int(port)
         self.server = None
         self.client = None
         self.write_lock = threading.Lock()
         self.play_buffer = None
         self.play_text = ""
-        self.MAX_PLAY_BYTES = 32 * 1024 * 1024
+        self.play_controller = None
 
         self._closed = False
         self._close_lock = threading.Lock()
+        self._led_updates = threading.Condition()
+        self._pending_led = None
+        self._led_worker = None
 
-    def send(self, kind, payload):
+    @property
+    def pepper_active(self):
+        return self.connection.controller is not None
+
+    def send(self, kind, payload, expected_client=None):
         with self.write_lock:
-            if self.client is None:
+            client = self.client
+            if client is None:
                 return
-            send_frame(self.client, kind, payload)
+            if expected_client is not None and client is not expected_client:
+                return
+            send_frame(client, kind, payload)
 
-    def on_microphone_audio(self, data):
+    def _queue_led(self, state, client, pepper=None):
+        with self._led_updates:
+            if self._closed or self.client is not client:
+                return
+            if pepper is None:
+                pepper = self.connection.controller
+            self._pending_led = (pepper, state)
+            self._led_updates.notify()
+
+    def _update_recording_leds(self):
+        while True:
+            with self._led_updates:
+                while self._pending_led is None and not self._closed:
+                    self._led_updates.wait()
+                if self._closed:
+                    return
+                pepper, state = self._pending_led
+                self._pending_led = None
+            if pepper is not None and self.connection.controller is pepper:
+                try:
+                    pepper.set_led_state(state)
+                except Exception as exc:
+                    if is_connection_error(exc):
+                        self.connection.invalidate(pepper, str(exc))
+                    else:
+                        log.exception("Could not set Pepper LEDs")
+
+    def on_microphone_audio(self, client, data):
         try:
-            self.send(b"A", data)
+            self.send(b"A", data, expected_client=client)
         except Exception:
             log.exception("Cannot forward microphone frame")
-            self.audio_client.stop_microphone_recording()
+            if self.client is client:
+                self.audio_client.stop_microphone_recording()
 
-    def on_microphone_end(self, error):
-        try:
-            self.pepper.set_led_state("idle")
-        except Exception:
-            log.exception("Could not reset Pepper LEDs after microphone recording")
+    def on_microphone_end(self, client, error):
+        self._queue_led("idle", client)
         try:
             self.send(
                 b"E",
                 {"event": "pepper_recording_stopped", "error": error},
+                expected_client=client,
             )
         except Exception:
             log.exception("Cannot deliver microphone completion")
 
+    def _robot_reply(self, pepper, result):
+        if self.connection.controller is not pepper:
+            result = PEPPER_UNAVAILABLE
+        self.send(TYPE_JSON, result)
+
+    def _robot_error(self, pepper, operation, exc):
+        if is_connection_error(exc):
+            self.connection.invalidate(pepper, str(exc))
+        if self.connection.controller is pepper:
+            log.exception("%s failed", operation)
+        self._robot_reply(pepper, {"status": "error", "message": str(exc)})
+
+    def _clear_playback(self):
+        self.play_buffer = None
+        self.play_text = ""
+        self.play_controller = None
 
     def command(self, msg):
         command = msg.get("command")
         if command == "start_pepper_recording":
             log.info("Starting Pepper microphone recording")
-            self.pepper.set_led_state("listening")
+            client = self.client
             # Reply before audio starts, so the backend knows what follows.
             self.send(
-                b"J",
+                TYPE_JSON,
                 {
                     "status": "pepper_recording_started",
                     "sample_rate": 16000,
@@ -86,27 +149,40 @@ class PepperBridge:
                     "format": "s16le",
                 },
             )
+            self._queue_led("listening", client)
             try:
                 self.audio_client.start_microphone_recording(
-                    self.on_microphone_audio, self.on_microphone_end
+                    partial(self.on_microphone_audio, client),
+                    partial(self.on_microphone_end, client),
                 )
             except Exception as exc:
-                self.send(
-                    b"E",
-                    {
-                        "event": "pepper_recording_stopped",
-                        "error": str(exc),
-                    },
-                )
-                self.pepper.set_led_state("idle")
-        elif command == "stop_pepper_recording":
-            # Do NOT block the main reader; on_end sends the Pepper stop event.
+                self.on_microphone_end(client, str(exc))
+            return
+        if command == "stop_pepper_recording":
             log.info("Stopping Pepper microphone recording")
             self.audio_client.stop_microphone_recording()
-        elif command == "stream_audio":
+            return
+        if command == "person_present" and self.presence_source != "pepper":
+            try:
+                present = self.audio_client.person_present()
+            except Exception as exc:
+                log.exception("Pi presence detection failed")
+                self.send(TYPE_JSON, {"status": "error", "message": str(exc)})
+            else:
+                self.send(TYPE_JSON, {"status": "success", "present": present})
+            return
+        if command not in ("stream_audio", "speak", "gesture", "person_present"):
+            self.send(TYPE_JSON, {"status": "error", "message": "Unknown command"})
+            return
+
+        pepper = self.connection.controller
+        if pepper is None:
+            self.send(TYPE_JSON, PEPPER_UNAVAILABLE)
+            return
+        if command == "stream_audio":
             if self.play_buffer is not None:
                 self.send(
-                    b"J", {"status": "error", "message": "Playback already active"}
+                    TYPE_JSON, {"status": "error", "message": "Playback already active"}
                 )
                 return
             if (
@@ -115,128 +191,130 @@ class PepperBridge:
                 or msg.get("format") != "s16le"
             ):
                 self.send(
-                    b"J",
+                    TYPE_JSON,
                     {"status": "error", "message": "Expected 48000 Hz stereo s16le"},
                 )
                 return
             self.play_buffer = bytearray()
             self.play_text = msg.get("text", "")
-            self.send(b"J", {"status": "ready_for_audio"})
-        elif command == "speak":
-            try:
+            self.play_controller = pepper
+            self.send(TYPE_JSON, {"status": "ready_for_audio"})
+            return
+
+        try:
+            if command == "person_present":
+                result = {"status": "success", "present": pepper.is_person_present()}
+            else:
                 if self.play_buffer is not None:
-                    raise RuntimeError("Cannot speak while audio is buffered")
-                self.pepper.set_led_state("speaking")
-                self.pepper.speak(msg.get("target", ""))
-                self.send(b"J", {"status": "success"})
-            except Exception as exc:
-                log.exception("Speak failed")
-                self.send(b"J", {"status": "error", "message": str(exc)})
-        elif command == "gesture":
-            try:
-                if self.play_buffer is not None:
-                    raise RuntimeError("Cannot gesture while audio is buffered")
-                log.info("Executing gesture: %s", msg.get("target"))
-                result = self.pepper.execute_animation(msg.get("target"))
-                self.send(b"J", result)
-            except Exception as exc:
-                log.exception("Gesture failed: %s", str(exc))
-                self.send(b"J", {"status": "error", "message": str(exc)})
-
-        elif command == "person_present":
-            log.info("Checking person presence...")
-            try:
-                present = self.pepper.is_person_present()
-                log.info("Presence detection result: %s", present)
-
-                self.send(b"J", {"status": "success", "present": present})
-
-            except Exception as exc:
-                log.exception("Presence detection failed")
-                self.send(b"J", {"status": "error", "message": str(exc)})
+                    raise RuntimeError("Cannot %s while audio is buffered" % command)
+                if command == "speak":
+                    self._queue_led("speaking", self.client, pepper)
+                    pepper.speak(msg.get("target", ""))
+                    result = {"status": "success"}
+                else:
+                    log.info("Executing gesture: %s", msg.get("target"))
+                    result = pepper.execute_animation(msg.get("target"))
+        except Exception as exc:
+            self._robot_error(pepper, command, exc)
         else:
-            self.send(b"J", {"status": "error", "message": "Unknown command"})
+            self._robot_reply(pepper, result)
+
+    def _finish_playback(self):
+        if self.play_buffer is None:
+            raise ValueError("Unexpected playback finish")
+        pepper = self.play_controller
+        samples = bytes(self.play_buffer)
+        text = self.play_text
+        self._clear_playback()
+        if self.connection.controller is not pepper:
+            self.send(TYPE_JSON, PEPPER_UNAVAILABLE)
+            return
+        active_activity = pepper.activities.active_name()
+        if active_activity is not None:
+            log.info("Waiting for Pepper activity %s before audio playback", active_activity)
+            self.send(
+                TYPE_JSON,
+                {"status": "waiting_for_activity", "activity": active_activity},
+            )
+            idle = pepper.activities.wait_until_idle(self.ACTIVITY_WAIT_TIMEOUT)
+            if self.connection.controller is not pepper:
+                self.send(TYPE_JSON, PEPPER_UNAVAILABLE)
+                return
+            if not idle:
+                self.send(
+                    TYPE_JSON,
+                    {"status": "error", "message": "Timed out waiting for Pepper activity to finish"},
+                )
+                return
+        try:
+            pepper.speak(text, audio_buffer=samples, wait_for_completion=True)
+        except Exception as exc:
+            self._robot_error(pepper, "Speaker playback", exc)
+        else:
+            self._robot_reply(
+                pepper,
+                {"status": "playback_complete", "message": "Audio playback completed"},
+            )
 
     def serve_client(self, client):
-        self.client = client
+        with self._close_lock:
+            if self._closed:
+                return
+            self.client = client
         try:
             while True:
                 kind, payload = recv_frame(client)
-                if kind == b"J":
+                if kind == TYPE_JSON:
                     self.command(decode_json(payload))
-                elif kind == b"P":
+                elif kind == TYPE_PCM:
                     if self.play_buffer is None:
                         raise ValueError("Unexpected speaker PCM")
                     if len(self.play_buffer) + len(payload) > self.MAX_PLAY_BYTES:
                         raise ValueError("Speaker PCM exceeds buffer limit")
                     self.play_buffer.extend(payload)
-                elif kind == b"F":
-                    if self.play_buffer is None:
-                        raise ValueError("Unexpected playback finish")
-                    samples = bytes(self.play_buffer)
-                    text = self.play_text
-                    self.play_buffer = None
-                    self.play_text = ""
-                    try:
-                        active_activity = self.pepper.activities.active_name()
-                        if active_activity is not None:
-                            log.info(
-                                "Waiting for Pepper activity %s before audio playback",
-                                active_activity,
-                            )
-                            self.send(
-                                b"J",
-                                {
-                                    "status": "waiting_for_activity",
-                                    "activity": active_activity,
-                                },
-                            )
-                            if not self.pepper.activities.wait_until_idle(
-                                self.ACTIVITY_WAIT_TIMEOUT
-                            ):
-                                raise RuntimeError(
-                                    "Timed out waiting for Pepper activity to finish"
-                                )
-                        self.pepper.speak(
-                            text,
-                            audio_buffer=samples,
-                            wait_for_completion=True,
-                        )
-                        self.send(
-                            b"J",
-                            {
-                                "status": "playback_complete",
-                                "message": "Audio playback completed",
-                            },
-                        )
-                    except Exception as exc:
-                        log.exception("Speaker playback failed")
-                        self.send(b"J", {"status": "error", "message": str(exc)})
+                elif kind == TYPE_FINISH:
+                    self._finish_playback()
                 else:
                     raise ValueError("Invalid frame type")
-        except (OSError, EOFError):
+        except (socket.error, OSError, EOFError):
             log.info("Backend disconnected")
         except Exception:
             log.exception("Backend connection error")
         finally:
-            self.audio_client.stop()
-            self.client = None
-            self.play_buffer = None
-            self.play_text = ""
+            try:
+                self.audio_client.stop()
+            finally:
+                self.client = None
+                self._clear_playback()
 
     def start(self):
-        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind((self.host, self.port))
-        self.server.listen(1)
-        log.info("Bridge listening on %s:%s", self.host, self.port)
-        # self.macarena()
         try:
-            while True:
-                client, address = self.server.accept()
-                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self.serve_client(client)
-                client.close()
+            self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.server.bind((self.host, self.port))
+            self.server.listen(1)
+            self.server.settimeout(0.5)
+            log.info("Bridge listening on %s:%s", *self.server.getsockname())
+            self.connection.start()
+            with self._close_lock:
+                if self._closed:
+                    return
+                self._led_worker = threading.Thread(
+                    target=self._update_recording_leds, name="pepper-recording-leds"
+                )
+                self._led_worker.daemon = True
+                self._led_worker.start()
+            while not self._closed:
+                try:
+                    client, _ = self.server.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    client.setblocking(True)
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.serve_client(client)
+                finally:
+                    client.close()
         except (OSError, socket.error):
             if not self._closed:
                 raise
@@ -248,23 +326,21 @@ class PepperBridge:
             if self._closed:
                 return
             self._closed = True
+        self.connection.request_stop()
+        with self._led_updates:
+            self._led_updates.notify()
+        for sock in (self.client, self.server):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except socket.error:
+                    pass
+                sock.close()
         try:
             self.audio_client.stop()
         except Exception:
             log.exception("Failed to stop Pi audio client")
-        client = self.client
-        if client is not None:
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except socket.error:
-                pass
-            try:
-                client.close()
-            except socket.error:
-                pass
-        if self.server is not None:
-            try:
-                self.server.close()
-            except socket.error:
-                pass
-        self.pepper.close()
+        finally:
+            self.connection.close()
+            if self._led_worker is not None:
+                self._led_worker.join(2.0)

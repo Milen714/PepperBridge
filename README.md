@@ -3,8 +3,8 @@
 The Pepper bridge runs under Python 2.7 because the NAOqi Python SDK uses
 Python 2.7. The supported SDK archive is NAOqi 2.8.7.4 for Linux amd64. Docker
 sets `PYTHONPATH`, `QI_SDK_PREFIX`, and `LD_LIBRARY_PATH` for the extracted
-SDK. Pepper services use remote `ALProxy` connections created by
-`PepperServices` and shared with focused capabilities.
+SDK. `PepperServices` opens a NAOqi session and shares its service proxies
+with the robot capabilities.
 
 The SDK archive is not stored in Git. Download
 `pynaoqi-python2.7-2.8.7.4-linux64-20210819_141148.tar.gz` from the
@@ -136,6 +136,13 @@ s16le with the existing 32 MiB buffering limit; microphone audio remains
 starts. The existing `execution: started` field distinguishes that response;
 task completion, cancellation, and errors are recorded in logs without adding
 an unsolicited completion frame.
+
+The bridge accepts backend connections before connecting to Pepper and retries
+every 10 seconds while Pepper is unavailable. Pi microphone recording and
+LD2410 presence continue during an outage. A command that needs Pepper receives
+a JSON reply with `status: warning` and `code: pepper_unavailable`. The backend
+can keep its socket open and use it after Pepper reconnects. An interrupted
+playback request ends with the warning.
 
 Speech (including its optional PCM buffer), standalone buffered playback,
 incremental PCM playback, and gestures use one activity coordinator. Only one

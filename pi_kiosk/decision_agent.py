@@ -10,18 +10,18 @@ from typing import Any
 log = logging.getLogger("pi-kiosk.decision")
 
 _BARE_AGREEMENT_PATTERN = re.compile(
-    r"^\s*(?:(?:yes|yeah|yep|yup|sure|ok|okay|alright|well)[,.!? ]+)*"
-    r"(?:yes|yeah|yep|yup|sure|ok|okay|alright|please|yes[, ]+please|"
-    r"yeah[, ]+sure|sure thing|of course|sounds good|go ahead|"
-    r"let(?:'s| us) (?:talk|chat|start(?: a| the)?(?: chat| conversation)?|begin|go)|"
-    r"start(?: a| the)? (?:chat|conversation)|"
-    r"i(?:'d| would) love to|why not)"
-    r"(?:[,.!? ]+(?:pepper|please|sure|thanks|thank you))*[.!? ]*$",
+    r"^\s*(?:(?:yes|yeah|yep|yup|sure|ok|okay|alright|well)\s+)*"
+    r"(?:yes|yeah|yep|yup|sure|ok|okay|alright|please|yes\s+please|"
+    r"yeah\s+sure|sure\s+thing|of\s+course|sounds\s+good|go\s+ahead|"
+    r"let(?:'s| us)\s+(?:talk|chat|start(?:\s+a|\s+the)?(?:\s+chat|\s+conversation)?|begin|go)|"
+    r"start(?:\s+a|\s+the)?\s+(?:chat|conversation)|"
+    r"i(?:'d| would)\s+love\s+to|why\s+not)"
+    r"(?:\s+(?:pepper|please|sure|thanks|thank\s+you))*\s*$",
     re.IGNORECASE,
 )
 
 # High-precision patterns for unambiguous standby intents where tiny local models
-# can otherwise drift (e.g. "Who are you again?" -> start_conversation).
+# can otherwise drift (e.g. "Who are you again?" or "No, thank you." -> start_conversation).
 _INTRODUCE_PATTERN = re.compile(
     r"(?:"
     r"\bwho(?:'s| is| are)?\s+(?:are\s+)?you\b"
@@ -36,21 +36,25 @@ _INTRODUCE_PATTERN = re.compile(
 )
 
 _GREET_PATTERN = re.compile(
-    r"^\s*(?:(?:hi|hello|hey|good morning|good afternoon|good evening)"
-    r"(?:[, ]+(?:there|pepper|robot|buddy))*|"
-    r"(?:(?:hey|hi|hello|please)[, ]+)*"
+    r"^\s*(?:(?:hi|hello|hey|good\s+morning|good\s+afternoon|good\s+evening)"
+    r"(?:\s+(?:there|pepper|robot|buddy))*|"
+    r"(?:(?:hey|hi|hello|please)\s+)*"
     r"(?:can|could|would|will)\s+you\s+(?:please\s+)?wave(?:\s+at\s+me|\s+hello|\s+hi)?)"
-    r"[.!? ]*$",
+    r"\s*$",
     re.IGNORECASE,
 )
 
 _DECLINE_PATTERN = re.compile(
-    r"^\s*(?:(?:no|nope|nah|ok|okay|alright|well|thanks|thank you)[,.!? ]+)*"
-    r"(?:no\s+thanks|no\s+thank\s+you|not\s+(?:right\s+)?now|maybe\s+later|"
-    r"(?:i(?:'m| am)\s+)?just\s+looking(?:\s+around)?|"
-    r"i\s+(?:have\s+to|gotta|need\s+to|should)\s+go|"
+    r"^\s*(?:(?:ok|okay|alright|well|thanks|thank\s+you|sorry)\s+)*"
+    r"(?:no|nope|nah|no\s+thanks|no\s+thank\s+you|"
+    r"not\s+(?:right\s+)?now|not\s+interested|maybe\s+(?:later|next\s+time)|"
+    r"(?:no\s+)?i(?:'m| am)\s+(?:good|fine|okay|ok|busy|just\s+looking(?:\s+around)?)|"
+    r"just\s+looking(?:\s+around)?|"
+    r"(?:no\s+)?i\s+(?:have\s+to|gotta|need\s+to|should)\s+go|"
     r"bye|goodbye|bye\s+bye|see\s+you(?:\s+later)?)"
-    r"(?:[,.!? ]+(?:thanks|thank you|pepper|bye|goodbye|i(?:'m| am)\s+just\s+looking(?:\s+around)?|i\s+have\s+to\s+go))*[.!? ]*$",
+    r"(?:\s+(?:thanks|thank\s+you|pepper|bye|goodbye|"
+    r"i(?:'m| am)\s+(?:good|fine|just\s+looking(?:\s+around)?)|"
+    r"i\s+(?:have\s+to|gotta|need\s+to|should)\s+go))*\s*$",
     re.IGNORECASE,
 )
 
@@ -74,35 +78,42 @@ def clean_transcript(transcript: str) -> str:
     return cleaned
 
 
+def normalize_for_matching(transcript: str) -> str:
+    """Collapse punctuation (commas, periods, exclamation/question marks) into spaces."""
+    cleaned = clean_transcript(transcript)
+    return re.sub(r"\s+", " ", re.sub(r"[,.;!?]+", " ", cleaned)).strip()
+
+
 def is_bare_agreement(transcript: str) -> bool:
     """Return True when the utterance is purely agreeing to start chatting."""
-    cleaned = clean_transcript(transcript)
-    return bool(cleaned and _BARE_AGREEMENT_PATTERN.fullmatch(cleaned))
+    normalized = normalize_for_matching(transcript)
+    return bool(normalized and _BARE_AGREEMENT_PATTERN.fullmatch(normalized))
 
 
 def is_substantive_opening_utterance(transcript: str) -> bool:
     """Return True when the visitor asked a real question/topic rather than a bare 'yes'."""
-    cleaned = clean_transcript(transcript)
-    if not cleaned:
+    normalized = normalize_for_matching(transcript)
+    if not normalized:
         return False
-    if _BARE_AGREEMENT_PATTERN.fullmatch(cleaned):
+    if _BARE_AGREEMENT_PATTERN.fullmatch(normalized):
         return False
-    words = [w for w in re.split(r"\s+", cleaned) if any(ch.isalnum() for ch in w)]
+    words = [w for w in normalized.split() if any(ch.isalnum() for ch in w)]
     return len(words) >= 2
 
 
 def match_direct_intent(transcript: str) -> KioskDecision | None:
     """Resolve clear, unambiguous standby intents before falling back to Needle 3."""
     cleaned = clean_transcript(transcript)
-    if not cleaned:
+    normalized = normalize_for_matching(cleaned)
+    if not normalized:
         return None
-    if _INTRODUCE_PATTERN.search(cleaned):
+    if _INTRODUCE_PATTERN.search(normalized):
         return KioskDecision(tool="introduce_pepper", transcript=cleaned, confidence=1.0)
-    if _DECLINE_PATTERN.fullmatch(cleaned):
+    if _DECLINE_PATTERN.fullmatch(normalized):
         return KioskDecision(tool="decline_and_goodbye", transcript=cleaned, confidence=1.0)
-    if _GREET_PATTERN.fullmatch(cleaned):
+    if _GREET_PATTERN.fullmatch(normalized):
         return KioskDecision(tool="greet_visitor", transcript=cleaned, confidence=1.0)
-    if _BARE_AGREEMENT_PATTERN.fullmatch(cleaned):
+    if _BARE_AGREEMENT_PATTERN.fullmatch(normalized):
         return KioskDecision(
             tool="start_conversation",
             transcript=cleaned,

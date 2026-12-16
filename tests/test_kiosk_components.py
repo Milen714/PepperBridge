@@ -244,10 +244,19 @@ class KioskComponentsTests(unittest.TestCase):
             agent.decide_from_transcript("Good afternoon, Pepper.").tool,
             "greet_visitor",
         )
-        self.assertEqual(
-            agent.decide_from_transcript("No thanks. I'm just looking around.").tool,
-            "decline_and_goodbye",
-        )
+        for decline in (
+            "No, thank you.",
+            "No thanks.",
+            "No.",
+            "Nope, I'm good.",
+            "No thanks. I'm just looking around.",
+            "Maybe next time, thanks.",
+        ):
+            self.assertEqual(
+                agent.decide_from_transcript(decline).tool,
+                "decline_and_goodbye",
+                decline,
+            )
 
     def test_play_animated_audio_runs_animation_and_pcm_concurrently(self):
         coordinator = ActivityCoordinator()

@@ -1,4 +1,4 @@
-"""Persistent Pi kiosk standby daemon connecting pi-audio, Cactus, and Backend /kiosk/pi."""
+"""Persistent Pi kiosk standby daemon: LD2410 radar + Silero ONNX VAD + Whistle STT."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.request
 
 import websockets
 
-from .decision_agent import KioskDecisionAgent
+from .transcriber import WhistleTranscriber
 from .vad import FRAME_BYTES, SileroOnnxVad, SpeechSegmenter
 from .zone_tracker import ZoneTracker
 
@@ -40,9 +40,6 @@ class PiKioskRunner:
             "/app/models/silero_vad.onnx",
         )
         self.stt_language = os.environ.get("KIOSK_STT_LANGUAGE", "en").strip() or None
-        self.confidence_threshold = float(
-            os.environ.get("KIOSK_CONFIDENCE_THRESHOLD", "0.35")
-        )
         self.playback_tail_mute_sec = float(
             os.environ.get("KIOSK_PLAYBACK_TAIL_MUTE_SEC", "0.6")
         )
@@ -57,15 +54,12 @@ class PiKioskRunner:
         self.segmenter = SpeechSegmenter(
             self.vad.speech_probability,
             reset_scorer=self.vad.reset,
-            speech_threshold=float(os.environ.get("KIOSK_VAD_THRESHOLD", "0.5")),
+            speech_threshold=float(os.environ.get("KIOSK_VAD_THRESHOLD", "0.55")),
             min_speech_ms=float(os.environ.get("KIOSK_MIN_SPEECH_MS", "300")),
             min_silence_ms=float(os.environ.get("KIOSK_MIN_SILENCE_MS", "650")),
             max_speech_ms=float(os.environ.get("KIOSK_MAX_SPEECH_MS", "8000")),
         )
-        self.decision_agent = KioskDecisionAgent(
-            language=self.stt_language,
-            confidence_threshold=self.confidence_threshold,
-        )
+        self.transcriber = WhistleTranscriber(language=self.stt_language)
 
         self.mode = "paused"
         self.pepper_speaking = False
@@ -152,6 +146,10 @@ class PiKioskRunner:
                 self.segmenter.reset()
             else:
                 self.mute_until = time.monotonic() + self.playback_tail_mute_sec
+        elif msg_type == "action_applied":
+            tool = data.get("tool")
+            if isinstance(tool, str) and tool:
+                self.zone_tracker.record_action(tool)
 
     async def _radar_loop(self) -> None:
         last_telemetry_at = 0.0
@@ -214,9 +212,6 @@ class PiKioskRunner:
                             "type": "tool_call",
                             "source": "radar",
                             "tool": trigger.tool,
-                            "transcript": "",
-                            "initial_utterance": "",
-                            "confidence": 1.0,
                             "zone": trigger.zone,
                             "distance_cm": trigger.distance_cm,
                         }
@@ -245,7 +240,11 @@ class PiKioskRunner:
                 )
                 self.segmenter.reset()
 
-                while not self._stop_event.is_set() and self.mode == "standby" and self._ws is not None:
+                while (
+                    not self._stop_event.is_set()
+                    and self.mode == "standby"
+                    and self._ws is not None
+                ):
                     try:
                         frame = await asyncio.wait_for(
                             reader.readexactly(FRAME_BYTES),
@@ -267,31 +266,20 @@ class PiKioskRunner:
                     if utterance is None:
                         continue
 
-                    decision = await asyncio.to_thread(
-                        self.decision_agent.decide_from_audio,
+                    transcript = await asyncio.to_thread(
+                        self.transcriber.transcribe,
                         utterance,
                     )
-                    if decision is None or self.mode != "standby" or self.pepper_speaking:
+                    if not transcript or self.mode != "standby" or self.pepper_speaking:
                         continue
 
-                    self.zone_tracker.record_action(decision.tool)
-                    log.info(
-                        "Speech decision: tool=%s conf=%.3f transcript=%r initial=%r",
-                        decision.tool,
-                        decision.confidence,
-                        decision.transcript,
-                        decision.initial_utterance,
-                    )
                     await self._send_json(
                         {
-                            "type": "tool_call",
-                            "source": "speech",
-                            "tool": decision.tool,
-                            "transcript": decision.transcript,
-                            "initial_utterance": decision.initial_utterance,
-                            "confidence": decision.confidence,
+                            "type": "speech",
+                            "transcript": transcript,
                             "zone": self.zone_tracker.zone,
                             "distance_cm": self.zone_tracker.distance_cm,
+                            "stage": self.zone_tracker.stage,
                         }
                     )
             except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
@@ -313,12 +301,11 @@ class PiKioskRunner:
 
     async def run(self) -> None:
         log.info(
-            "Pre-loading Cactus Whistle (lang=%s) + Needle 3 (threshold=%.2f)...",
+            "Pre-loading Cactus Whistle STT (lang=%s)...",
             self.stt_language or "auto",
-            self.confidence_threshold,
         )
-        await asyncio.to_thread(self.decision_agent.load)
-        log.info("Pi kiosk models loaded and ready")
+        await asyncio.to_thread(self.transcriber.load)
+        log.info("Pi kiosk ready")
 
         tasks = [
             asyncio.create_task(self._backend_ws_loop(), name="backend-ws"),
@@ -331,7 +318,6 @@ class PiKioskRunner:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            self.decision_agent.close()
 
 
 def main() -> None:

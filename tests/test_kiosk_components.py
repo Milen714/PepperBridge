@@ -12,10 +12,7 @@ from bridge.server import PepperBridge
 from pepper.activity import ActivityCoordinator
 from pepper.capabilities.animation import AnimationCapability
 from pepper.capabilities.speech import SpeechCapability
-from pi_kiosk.decision_agent import (
-    KioskDecisionAgent,
-    is_substantive_opening_utterance,
-)
+from pi_kiosk.transcriber import WhistleTranscriber, clean_transcript
 from pi_kiosk.vad import FRAME_SAMPLES, SpeechSegmenter
 from pi_kiosk.zone_tracker import ZoneTracker
 
@@ -165,98 +162,21 @@ class KioskComponentsTests(unittest.TestCase):
         # 2 pre-roll + 10 speech + 3 silence = 15 frames
         self.assertEqual(len(emitted), 15 * FRAME_SAMPLES)
 
-    def test_decision_agent_filters_low_confidence_and_detects_opening_questions(self):
-        self.assertFalse(is_substantive_opening_utterance("Yes please"))
-        self.assertFalse(is_substantive_opening_utterance('"Yes, sure. Let\'s talk."'))
-        self.assertFalse(
-            is_substantive_opening_utterance("Okay, let's start a conversation.")
-        )
-        self.assertTrue(is_substantive_opening_utterance("What is the EU AI Act?"))
+    def test_whistle_transcriber_cleans_quotes_and_ignores_fillers(self):
+        self.assertEqual(clean_transcript('"Who are you again?"'), "Who are you again?")
+        self.assertEqual(clean_transcript("  'No, thank you.'  "), "No, thank you.")
 
-        class StubNeedle:
-            def __init__(self, mapping):
-                self.mapping = mapping
-
-            def complete(self, text):
-                return self.mapping[text]
-
-        needle = StubNeedle(
-            {
-                "did you get coffee": {
-                    "confidence": 0.14,
-                    "function_calls": [{"name": "greet_visitor", "arguments": {}}],
-                },
-                "I think the meeting is at 3": {
-                    "confidence": 0.65,
-                    "function_calls": [{"name": "ignore_unrelated", "arguments": {}}],
-                },
-                "Yes.": {
-                    "confidence": 0.21,
-                    "function_calls": [{"name": "start_conversation", "arguments": {}}],
-                },
-                "Yes please": {
-                    "confidence": 0.72,
-                    "function_calls": [{"name": "start_conversation", "arguments": {}}],
-                },
-                "What is the EU AI Act?": {
-                    "confidence": 0.68,
-                    "function_calls": [{"name": "start_conversation", "arguments": {}}],
-                },
-            }
-        )
-        agent = KioskDecisionAgent(
+        outputs = iter([{"text": '"What is the EU AI Act?"'}, {"text": "..."}, {"text": "um"}])
+        stt = WhistleTranscriber(
             language="en",
-            confidence_threshold=0.38,
-            transcribe_fn=lambda _audio, language=None: {"text": '"What is the EU AI Act?"'},
-            needle_agent=needle,
+            transcribe_fn=lambda _audio, language=None: next(outputs),
         )
-
-        self.assertIsNone(agent.decide_from_transcript("did you get coffee"))
-        self.assertIsNone(agent.decide_from_transcript("I think the meeting is at 3"))
-
-        short_yes = agent.decide_from_transcript("Yes.")
-        self.assertIsNotNone(short_yes)
-        self.assertEqual(short_yes.tool, "start_conversation")
-        self.assertEqual(short_yes.initial_utterance, "")
-
-        yes_dec = agent.decide_from_transcript("Yes please")
-        self.assertEqual(yes_dec.tool, "start_conversation")
-        self.assertEqual(yes_dec.initial_utterance, "")
-
-        q_dec = agent.decide_from_audio(np.zeros(1600, dtype=np.float32))
-        self.assertEqual(q_dec.tool, "start_conversation")
-        self.assertEqual(q_dec.initial_utterance, "What is the EU AI Act?")
-
-        # Direct intent guardrails catch phrasing that tiny models misroute
-        for phrase in (
-            "Who are you?",
-            "Who are you again?",
-            "Sorry, who are you again?",
-            "Who's are you?",
-            "What is your name again?",
-            "Tell me about yourself.",
-        ):
-            dec = agent.decide_from_transcript(phrase)
-            self.assertEqual(dec.tool, "introduce_pepper", phrase)
-            self.assertEqual(dec.initial_utterance, "", phrase)
-
         self.assertEqual(
-            agent.decide_from_transcript("Good afternoon, Pepper.").tool,
-            "greet_visitor",
+            stt.transcribe(np.zeros(1600, dtype=np.float32)),
+            "What is the EU AI Act?",
         )
-        for decline in (
-            "No, thank you.",
-            "No thanks.",
-            "No.",
-            "Nope, I'm good.",
-            "No thanks. I'm just looking around.",
-            "Maybe next time, thanks.",
-        ):
-            self.assertEqual(
-                agent.decide_from_transcript(decline).tool,
-                "decline_and_goodbye",
-                decline,
-            )
+        self.assertIsNone(stt.transcribe(np.zeros(1600, dtype=np.float32)))
+        self.assertIsNone(stt.transcribe(np.zeros(1600, dtype=np.float32)))
 
     def test_play_animated_audio_runs_animation_and_pcm_concurrently(self):
         coordinator = ActivityCoordinator()

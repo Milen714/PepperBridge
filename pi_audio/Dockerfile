@@ -11,4 +11,5 @@ COPY server.py presence_sensor.py /app/
 
 EXPOSE 50005
 EXPOSE 50006
+EXPOSE 50007
 CMD ["python3", "-u", "/app/server.py"]

@@ -92,6 +92,59 @@ class SpeechCapability(object):
             self._finish(operation)
             raise
 
+    def play_animated_audio(
+        self,
+        animation_player,
+        animation_path,
+        audio_buffer,
+        wait_for_completion=True,
+        on_animation_complete=None,
+    ):
+        """Play a movement animation concurrently with raw PCM audio (no ALAnimatedSpeech)."""
+        if not audio_buffer:
+            raise ValueError("Animated audio playback requires non-empty PCM bytes")
+        operation = self._begin("animated audio")
+        anim_done = threading.Event()
+        operation["anim_done"] = anim_done
+        operation["on_animation_complete"] = on_animation_complete
+
+        def _run_animation():
+            try:
+                animation_player.run(animation_path)
+                if not operation["cancel"].is_set() and on_animation_complete is not None:
+                    on_animation_complete()
+                log.info("Pepper concurrent animation completed: %s", animation_path)
+            except Exception as exc:
+                if not operation["cancel"].is_set():
+                    log.exception("Pepper concurrent animation failed: %s", animation_path)
+                    with self._lock:
+                        if operation["error"] is None:
+                            operation["error"] = exc
+            finally:
+                anim_done.set()
+
+        try:
+            self.motion.wakeUp()
+            self._raise_if_cancelled(operation)
+            self.awareness.start_looking_at_user()
+            self._raise_if_cancelled(operation)
+            anim_worker = threading.Thread(target=_run_animation)
+            anim_worker.daemon = True
+            operation["anim_worker"] = anim_worker
+            anim_worker.start()
+            self._submit_buffer(operation, audio_buffer)
+            self._start_monitor(operation)
+            if wait_for_completion:
+                operation["done"].wait()
+                if operation["error"]:
+                    raise operation["error"]
+        except Exception as exc:
+            log.exception("Pepper animated audio failed")
+            if not is_connection_error(exc) and not operation["cancel"].is_set():
+                self._wait_for_pcm_drain(operation)
+            self._finish(operation)
+            raise
+
     def _begin(self, name):
         with self._lock:
             if self._closed:
@@ -151,14 +204,16 @@ class SpeechCapability(object):
 
     def _watch(self, operation):
         task_id = operation["task_id"]
+        anim_done = operation.get("anim_done")
         try:
             while not operation["cancel"].is_set():
                 speech_active = (
                     task_id is not None and
                     self.animated_speech.isRunning(task_id)
                 )
+                anim_active = anim_done is not None and not anim_done.is_set()
                 audio_active = time.time() < operation["audio_deadline"]
-                if not speech_active and not audio_active:
+                if not speech_active and not anim_active and not audio_active:
                     if task_id is not None:
                         timed_out = self.animated_speech.wait(task_id, 0)
                         if timed_out:

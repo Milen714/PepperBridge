@@ -85,4 +85,19 @@ ANIMATIONS = {
         "animations/Stand/Gestures/ShowFloor_1",
         "animations/Stand/Gestures/ShowFloor_3",
     ),
+    # Kiosk standby movement-only actions (swap with custom Choregraphe paths anytime).
+    "kiosk_greet": (
+        "animations/Stand/Gestures/Hey_1",
+        "animations/Stand/Gestures/Hey_3",
+        "animations/Stand/Gestures/Hey_4",
+    ),
+    "kiosk_introduce": (
+        "animations/Stand/Gestures/Please_1",
+        "animations/Stand/Gestures/Explain_1",
+        "animations/Stand/Gestures/Give_3",
+    ),
+    "kiosk_dismiss": (
+        "animations/Stand/Gestures/Hey_1",
+        "animations/Stand/Emotions/Positive/Peaceful_1",
+    ),
 }

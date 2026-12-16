@@ -70,6 +70,18 @@ class PepperController(object):
               wait_for_completion=False):
         return self.speech.speak(text, audio_buffer, wait_for_completion)
 
+    def play_animated_audio(self, action, audio_buffer, wait_for_completion=True):
+        animation_path, index = self.animation.resolve_variant(action)
+        return self.speech.play_animated_audio(
+            self.services.get("animation_player"),
+            animation_path,
+            audio_buffer,
+            wait_for_completion=wait_for_completion,
+            on_animation_complete=lambda: self.animation.mark_variant_completed(
+                action, index
+            ),
+        )
+
     def play_raw_audio_buffer(self, raw_bytes):
         return self.speech.play_raw_audio_buffer(raw_bytes)
 

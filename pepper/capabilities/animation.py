@@ -21,6 +21,18 @@ class AnimationCapability(object):
         self._closed = False
         self._indices = {}
 
+    def resolve_variant(self, action):
+        variants = self.animations.get(action)
+        if not variants:
+            raise ValueError("Unsupported gesture: %s" % action)
+        with self._lock:
+            index = self._indices.get(action, 0)
+        return variants[index % len(variants)], index
+
+    def mark_variant_completed(self, action, index):
+        with self._lock:
+            self._indices[action] = index + 1
+
     def execute(self, action):
         variants = self.animations.get(action)
         if not variants:

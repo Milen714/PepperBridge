@@ -50,6 +50,7 @@ class PepperBridge(object):
         self.write_lock = threading.Lock()
         self.play_buffer = None
         self.play_text = ""
+        self.play_animation = None
         self.play_controller = None
 
         self._closed = False
@@ -132,6 +133,7 @@ class PepperBridge(object):
     def _clear_playback(self):
         self.play_buffer = None
         self.play_text = ""
+        self.play_animation = None
         self.play_controller = None
 
     def command(self, msg):
@@ -207,8 +209,21 @@ class PepperBridge(object):
                     {"status": "error", "message": "Expected 48000 Hz stereo s16le"},
                 )
                 return
+            animation = msg.get("animation")
+            if animation is not None and not isinstance(animation, (str, bytes)):
+                try:
+                    is_text = isinstance(animation, unicode)
+                except NameError:
+                    is_text = False
+                if not is_text:
+                    self.send(
+                        TYPE_JSON,
+                        {"status": "error", "message": "Invalid animation name"},
+                    )
+                    return
             self.play_buffer = bytearray()
             self.play_text = msg.get("text", "")
+            self.play_animation = animation
             self.play_controller = pepper
             self.send(TYPE_JSON, {"status": "ready_for_audio"})
             return
@@ -237,6 +252,7 @@ class PepperBridge(object):
         pepper = self.play_controller
         samples = bytes(self.play_buffer)
         text = self.play_text
+        animation = self.play_animation
         self._clear_playback()
         if self.connection.controller is not pepper:
             self.send(TYPE_JSON, PEPPER_UNAVAILABLE)
@@ -259,7 +275,12 @@ class PepperBridge(object):
                 )
                 return
         try:
-            pepper.speak(text, audio_buffer=samples, wait_for_completion=True)
+            if animation:
+                pepper.play_animated_audio(
+                    animation, audio_buffer=samples, wait_for_completion=True
+                )
+            else:
+                pepper.speak(text, audio_buffer=samples, wait_for_completion=True)
         except Exception as exc:
             self._robot_error(pepper, "Speaker playback", exc)
         else:

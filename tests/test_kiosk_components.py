@@ -167,7 +167,10 @@ class KioskComponentsTests(unittest.TestCase):
 
     def test_decision_agent_filters_low_confidence_and_detects_opening_questions(self):
         self.assertFalse(is_substantive_opening_utterance("Yes please"))
-        self.assertFalse(is_substantive_opening_utterance("Yeah sure, let's talk."))
+        self.assertFalse(is_substantive_opening_utterance('"Yes, sure. Let\'s talk."'))
+        self.assertFalse(
+            is_substantive_opening_utterance("Okay, let's start a conversation.")
+        )
         self.assertTrue(is_substantive_opening_utterance("What is the EU AI Act?"))
 
         class StubNeedle:
@@ -183,6 +186,14 @@ class KioskComponentsTests(unittest.TestCase):
                     "confidence": 0.14,
                     "function_calls": [{"name": "greet_visitor", "arguments": {}}],
                 },
+                "I think the meeting is at 3": {
+                    "confidence": 0.65,
+                    "function_calls": [{"name": "ignore_unrelated", "arguments": {}}],
+                },
+                "Yes.": {
+                    "confidence": 0.21,
+                    "function_calls": [{"name": "start_conversation", "arguments": {}}],
+                },
                 "Yes please": {
                     "confidence": 0.72,
                     "function_calls": [{"name": "start_conversation", "arguments": {}}],
@@ -195,12 +206,18 @@ class KioskComponentsTests(unittest.TestCase):
         )
         agent = KioskDecisionAgent(
             language="en",
-            confidence_threshold=0.35,
-            transcribe_fn=lambda _audio, language=None: {"text": "What is the EU AI Act?"},
+            confidence_threshold=0.38,
+            transcribe_fn=lambda _audio, language=None: {"text": '"What is the EU AI Act?"'},
             needle_agent=needle,
         )
 
         self.assertIsNone(agent.decide_from_transcript("did you get coffee"))
+        self.assertIsNone(agent.decide_from_transcript("I think the meeting is at 3"))
+
+        short_yes = agent.decide_from_transcript("Yes.")
+        self.assertIsNotNone(short_yes)
+        self.assertEqual(short_yes.tool, "start_conversation")
+        self.assertEqual(short_yes.initial_utterance, "")
 
         yes_dec = agent.decide_from_transcript("Yes please")
         self.assertEqual(yes_dec.tool, "start_conversation")

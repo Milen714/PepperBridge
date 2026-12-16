@@ -58,7 +58,7 @@ class SpeechSegmenter:
         min_speech_ms: float = 300.0,
         min_silence_ms: float = 650.0,
         max_speech_ms: float = 8000.0,
-        pre_roll_frames: int = 4,
+        pre_roll_frames: int = 8,
     ) -> None:
         self._scorer = scorer
         self._reset_scorer = reset_scorer

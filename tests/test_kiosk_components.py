@@ -227,6 +227,28 @@ class KioskComponentsTests(unittest.TestCase):
         self.assertEqual(q_dec.tool, "start_conversation")
         self.assertEqual(q_dec.initial_utterance, "What is the EU AI Act?")
 
+        # Direct intent guardrails catch phrasing that tiny models misroute
+        for phrase in (
+            "Who are you?",
+            "Who are you again?",
+            "Sorry, who are you again?",
+            "Who's are you?",
+            "What is your name again?",
+            "Tell me about yourself.",
+        ):
+            dec = agent.decide_from_transcript(phrase)
+            self.assertEqual(dec.tool, "introduce_pepper", phrase)
+            self.assertEqual(dec.initial_utterance, "", phrase)
+
+        self.assertEqual(
+            agent.decide_from_transcript("Good afternoon, Pepper.").tool,
+            "greet_visitor",
+        )
+        self.assertEqual(
+            agent.decide_from_transcript("No thanks. I'm just looking around.").tool,
+            "decline_and_goodbye",
+        )
+
     def test_play_animated_audio_runs_animation_and_pcm_concurrently(self):
         coordinator = ActivityCoordinator()
         events = []

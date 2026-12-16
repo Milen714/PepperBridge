@@ -20,6 +20,40 @@ _BARE_AGREEMENT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# High-precision patterns for unambiguous standby intents where tiny local models
+# can otherwise drift (e.g. "Who are you again?" -> start_conversation).
+_INTRODUCE_PATTERN = re.compile(
+    r"(?:"
+    r"\bwho(?:'s| is| are)?\s+(?:are\s+)?you\b"
+    r"|\bwhat\s+are\s+you\b"
+    r"|\bwhat(?:'s| is)\s+your\s+name\b"
+    r"|\bwhat\s+can\s+you\s+do\b"
+    r"|\bintroduce\s+yourself\b"
+    r"|\btell\s+me\s+about\s+yourself\b"
+    r"|\b(?:repeat\s+that|say\s+that\s+again)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_GREET_PATTERN = re.compile(
+    r"^\s*(?:(?:hi|hello|hey|good morning|good afternoon|good evening)"
+    r"(?:[, ]+(?:there|pepper|robot|buddy))*|"
+    r"(?:(?:hey|hi|hello|please)[, ]+)*"
+    r"(?:can|could|would|will)\s+you\s+(?:please\s+)?wave(?:\s+at\s+me|\s+hello|\s+hi)?)"
+    r"[.!? ]*$",
+    re.IGNORECASE,
+)
+
+_DECLINE_PATTERN = re.compile(
+    r"^\s*(?:(?:no|nope|nah|ok|okay|alright|well|thanks|thank you)[,.!? ]+)*"
+    r"(?:no\s+thanks|no\s+thank\s+you|not\s+(?:right\s+)?now|maybe\s+later|"
+    r"(?:i(?:'m| am)\s+)?just\s+looking(?:\s+around)?|"
+    r"i\s+(?:have\s+to|gotta|need\s+to|should)\s+go|"
+    r"bye|goodbye|bye\s+bye|see\s+you(?:\s+later)?)"
+    r"(?:[,.!? ]+(?:thanks|thank you|pepper|bye|goodbye|i(?:'m| am)\s+just\s+looking(?:\s+around)?|i\s+have\s+to\s+go))*[.!? ]*$",
+    re.IGNORECASE,
+)
+
 _IGNORED_TRANSCRIPTS = frozenset({"", ".", "..", "...", "you", "uh", "um", "hmm"})
 _NO_OP_TOOLS = frozenset({"ignore_unrelated"})
 
@@ -57,8 +91,29 @@ def is_substantive_opening_utterance(transcript: str) -> bool:
     return len(words) >= 2
 
 
+def match_direct_intent(transcript: str) -> KioskDecision | None:
+    """Resolve clear, unambiguous standby intents before falling back to Needle 3."""
+    cleaned = clean_transcript(transcript)
+    if not cleaned:
+        return None
+    if _INTRODUCE_PATTERN.search(cleaned):
+        return KioskDecision(tool="introduce_pepper", transcript=cleaned, confidence=1.0)
+    if _DECLINE_PATTERN.fullmatch(cleaned):
+        return KioskDecision(tool="decline_and_goodbye", transcript=cleaned, confidence=1.0)
+    if _GREET_PATTERN.fullmatch(cleaned):
+        return KioskDecision(tool="greet_visitor", transcript=cleaned, confidence=1.0)
+    if _BARE_AGREEMENT_PATTERN.fullmatch(cleaned):
+        return KioskDecision(
+            tool="start_conversation",
+            transcript=cleaned,
+            confidence=1.0,
+            initial_utterance="",
+        )
+    return None
+
+
 class KioskDecisionAgent:
-    """Transcribe visitor speech via Whistle and route intent via Needle 3."""
+    """Transcribe visitor speech via Whistle and route intent via direct rules + Needle 3."""
 
     def __init__(
         self,
@@ -105,17 +160,18 @@ class KioskDecisionAgent:
             @cactus.tool(
                 triggers=[
                     "who are you",
+                    "who are you again",
                     "who's are you",
                     "what are you",
                     "what can you do",
                     "what is your name",
                     "introduce yourself",
                     "tell me about yourself",
-                    "about yourself",
+                    "repeat that",
                 ]
             )
             def introduce_pepper():
-                """Introduce Pepper when the visitor asks who or what Pepper is, what Pepper can do, or to tell about itself."""
+                """Introduce Pepper as the Ethical Companion when asked who or what Pepper is, its name, or to repeat its introduction."""
                 return {"action": "introduce_pepper"}
 
             @cactus.tool(
@@ -139,7 +195,7 @@ class KioskDecisionAgent:
                 ]
             )
             def start_conversation():
-                """Start a conversation when the visitor agrees to chat or asks a question about AI, artificial intelligence, ethics, privacy, jobs, or EU policy."""
+                """Start an AI chat session when the visitor agrees to talk or mentions AI, artificial intelligence, ethics, privacy, jobs, or EU policy."""
                 return {"action": "start_conversation"}
 
             @cactus.tool(
@@ -167,11 +223,13 @@ class KioskDecisionAgent:
                     "phone",
                     "charger",
                     "weather",
-                    "where did i leave",
+                    "a little",
+                    "wait a second",
+                    "excuse me",
                 ]
             )
             def ignore_unrelated():
-                """Ignore unrelated side conversation, casual chatter between other people, or off-topic remarks not about Pepper or AI."""
+                """Ignore casual side conversation, unclear fragments, or off-topic remarks not about Pepper or AI."""
                 return {"action": "ignore_unrelated"}
 
             self._agent = cactus.Needle(
@@ -210,6 +268,10 @@ class KioskDecisionAgent:
         if cleaned.lower() in _IGNORED_TRANSCRIPTS or len(cleaned) < 2:
             return None
 
+        direct = match_direct_intent(cleaned)
+        if direct is not None:
+            return direct
+
         self.load()
         response = self._agent.complete(cleaned)
         if not isinstance(response, dict):
@@ -218,16 +280,6 @@ class KioskDecisionAgent:
         confidence = float(response.get("confidence") or 0.0)
         calls = response.get("function_calls") or []
         tool_name = calls[0].get("name") if calls else None
-
-        # Very short agreements ("Yes.", "Yes, please.") can have lower raw Needle
-        # confidence even when correctly routed to start_conversation.
-        if tool_name == "start_conversation" and is_bare_agreement(cleaned):
-            return KioskDecision(
-                tool="start_conversation",
-                transcript=cleaned,
-                confidence=round(confidence, 4),
-                initial_utterance="",
-            )
 
         if not tool_name or tool_name in _NO_OP_TOOLS or confidence < self.confidence_threshold:
             log.info(

@@ -44,6 +44,7 @@ services:
       pi-audio:
         condition: service_started
     volumes:
+      - "./pi_kiosk:/app/pi_kiosk:ro"
       - "pi_kiosk_hf_cache:/root/.cache/huggingface"
     environment:
       AUDIO_HOST: ${AUDIO_HOST:-pi-audio}

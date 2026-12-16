@@ -71,12 +71,16 @@ class PresenceSensor:
     @property
     def is_present(self):
         with self._state_lock:
-            return time.monotonic() - self._last_seen_time <= self.hold_time_sec
+            present = time.monotonic() - self._last_seen_time <= self.hold_time_sec
+            log.info(f"[RADAR INFO] Is person present: {present}")
+            return present
 
     @property
     def available(self):
         with self._state_lock:
-            return time.monotonic() - self._last_report_time <= 3.0
+            is_available = time.monotonic() - self._last_report_time <= 3.0
+            log.info(f"[RADAR INFO] Is available: {is_available}")
+            return is_available
 
     def snapshot(self):
         now = time.monotonic()

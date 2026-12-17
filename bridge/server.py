@@ -1,4 +1,5 @@
 # Python 2.7 NAOqi host. One backend socket and a Pi audio service client.
+import hmac
 import logging
 import os
 import socket
@@ -15,6 +16,11 @@ from pepper.services import is_connection_error
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("PepperBridge")
 
+try:
+    _TEXT_TYPE = unicode
+except NameError:
+    _TEXT_TYPE = str
+
 TYPE_JSON = b"J"
 TYPE_PCM = b"P"
 TYPE_FINISH = b"F"
@@ -25,17 +31,60 @@ PEPPER_UNAVAILABLE = {
 }
 
 
+def _to_utf8_bytes(value):
+    if isinstance(value, bytes):
+        return value
+    return value.encode("utf-8")
+
+
+def _tokens_match(provided, expected):
+    if not isinstance(provided, (bytes, _TEXT_TYPE)):
+        return False
+    left = _to_utf8_bytes(provided)
+    right = _to_utf8_bytes(expected)
+    if hasattr(hmac, "compare_digest"):
+        return hmac.compare_digest(left, right)
+    if len(left) != len(right):
+        return False
+    diff = 0
+    for a, b in zip(bytearray(left), bytearray(right)):
+        diff |= a ^ b
+    return diff == 0
+
+
+def _configure_client_socket(client):
+    client.setblocking(True)
+    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt_name, value in (
+        ("TCP_KEEPIDLE", 15),
+        ("TCP_KEEPINTVL", 5),
+        ("TCP_KEEPCNT", 3),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except (OSError, socket.error):
+                pass
+
+
 class PepperBridge(object):
     ACTIVITY_WAIT_TIMEOUT = 120.0
+    AUTH_TIMEOUT = 5.0
     MAX_PLAY_BYTES = 32 * 1024 * 1024
 
     def __init__(
         self, pepper_ip, host="0.0.0.0", port=9999,
         pepper_port=9559, presence_source="ld2410",
-        audio_host="pi-audio", audio_port=50005, presence_port=50006
+        audio_host="pi-audio", audio_port=50005, presence_port=50006,
+        auth_token=None
     ):
         if presence_source is None:
             presence_source = os.environ.get("PRESENCE_SOURCE", "ld2410")
+        if auth_token is None:
+            auth_token = os.environ.get("PEPPER_BRIDGE_TOKEN", "")
+        self.auth_token = (auth_token or "").strip()
         self.presence_source = PresenceCapability.validate_source(presence_source)
         self.audio_client = PiAudioClient(
             audio_host, audio_port, presence_port=presence_port
@@ -138,6 +187,12 @@ class PepperBridge(object):
 
     def command(self, msg):
         command = msg.get("command")
+        if command == "auth":
+            if not self.auth_token or _tokens_match(msg.get("token"), self.auth_token):
+                self.send(TYPE_JSON, {"status": "ok"})
+            else:
+                self.send(TYPE_JSON, {"status": "error", "message": "Unauthorized"})
+            return
         if command == "health":
             robot_available, reason = self.connection.health_status()
             self.send(
@@ -210,17 +265,12 @@ class PepperBridge(object):
                 )
                 return
             animation = msg.get("animation")
-            if animation is not None and not isinstance(animation, (str, bytes)):
-                try:
-                    is_text = isinstance(animation, unicode)
-                except NameError:
-                    is_text = False
-                if not is_text:
-                    self.send(
-                        TYPE_JSON,
-                        {"status": "error", "message": "Invalid animation name"},
-                    )
-                    return
+            if animation is not None and not isinstance(animation, (bytes, _TEXT_TYPE)):
+                self.send(
+                    TYPE_JSON,
+                    {"status": "error", "message": "Invalid animation name"},
+                )
+                return
             self.play_buffer = bytearray()
             self.play_text = msg.get("text", "")
             self.play_animation = animation
@@ -236,7 +286,11 @@ class PepperBridge(object):
                     raise RuntimeError("Cannot %s while audio is buffered" % command)
                 if command == "speak":
                     self._queue_led("speaking", self.client, pepper)
-                    pepper.speak(msg.get("target", ""))
+                    try:
+                        pepper.speak(msg.get("target", ""))
+                    except Exception:
+                        self._queue_led("idle", self.client, pepper)
+                        raise
                     result = {"status": "success"}
                 else:
                     log.info("Executing gesture: %s", msg.get("target"))
@@ -274,6 +328,7 @@ class PepperBridge(object):
                     {"status": "error", "message": "Timed out waiting for Pepper activity to finish"},
                 )
                 return
+        self._queue_led("speaking", self.client, pepper)
         try:
             if animation:
                 pepper.play_animated_audio(
@@ -288,6 +343,42 @@ class PepperBridge(object):
                 pepper,
                 {"status": "playback_complete", "message": "Audio playback completed"},
             )
+        finally:
+            self._queue_led("idle", self.client, pepper)
+
+    def _authenticate_client(self, client):
+        client.settimeout(self.AUTH_TIMEOUT)
+        try:
+            kind, payload = recv_frame(client)
+            msg = decode_json(payload) if kind == TYPE_JSON else None
+        except (socket.error, OSError, EOFError):
+            log.warning("Backend disconnected during authentication")
+            return False
+        except Exception:
+            log.warning("Invalid authentication frame from backend")
+            msg = None
+        finally:
+            try:
+                client.settimeout(None)
+            except (socket.error, OSError):
+                pass
+        if (
+            isinstance(msg, dict)
+            and msg.get("command") == "auth"
+            and _tokens_match(msg.get("token"), self.auth_token)
+        ):
+            self.send(TYPE_JSON, {"status": "ok"}, expected_client=client)
+            return True
+        log.warning("Rejected unauthenticated backend connection")
+        try:
+            self.send(
+                TYPE_JSON,
+                {"status": "error", "message": "Unauthorized"},
+                expected_client=client,
+            )
+        except (socket.error, OSError):
+            pass
+        return False
 
     def serve_client(self, client):
         with self._close_lock:
@@ -295,6 +386,8 @@ class PepperBridge(object):
                 return
             self.client = client
         try:
+            if self.auth_token and not self._authenticate_client(client):
+                return
             while True:
                 kind, payload = recv_frame(client)
                 if kind == TYPE_JSON:
@@ -343,8 +436,7 @@ class PepperBridge(object):
                 except socket.timeout:
                     continue
                 try:
-                    client.setblocking(True)
-                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    _configure_client_socket(client)
                     self.serve_client(client)
                 finally:
                     client.close()

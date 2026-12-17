@@ -6,7 +6,6 @@ import signal
 import socket
 import struct
 import subprocess
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -112,7 +111,13 @@ class CaptureCoordinator:
         self._capture_lock.release()
 
 
+class PresenceHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class PresenceHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     sensor = None
 
     def do_GET(self):
@@ -128,6 +133,15 @@ class PresenceHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         log.debug("Presence API: " + fmt, *args)
+
+
+_MODE_CONFIG = {
+    "respeaker": ("S16_LE", 2, 4),
+    "webcam": ("S16_LE", 1, 2),
+    "i2s": ("S32_LE", 2, 8),
+}
+_device_lock = threading.Lock()
+_cached_device = None
 
 
 def detect_device():
@@ -161,6 +175,20 @@ def detect_device():
     return fallback
 
 
+def get_device(refresh=False):
+    global _cached_device
+    with _device_lock:
+        if refresh or _cached_device is None:
+            _cached_device = detect_device()
+        return _cached_device
+
+
+def invalidate_device():
+    global _cached_device
+    with _device_lock:
+        _cached_device = None
+
+
 def read_exact(stream, num_bytes):
     chunks = []
     remaining = num_bytes
@@ -173,90 +201,68 @@ def read_exact(stream, num_bytes):
     return b"".join(chunks)
 
 
-def _stream_webcam(proc, conn, stop_event=None):
-    raw_bytes_per_chunk = CHUNK_SAMPLES * 2  # 1 ch * 2 bytes (S16_LE)
-    fmt = f"<{CHUNK_SAMPLES}h"
-    chunks_seen = 0
-
-    while not (stop_event and stop_event.is_set()):
-        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
-        if len(raw_bytes) < raw_bytes_per_chunk:
-            log.warning("arecord stream ended early (rc=%s)", proc.poll())
-            break
-
-        chunks_seen += 1
-        if chunks_seen <= SKIP_INITIAL_CHUNKS:
-            continue
-
+def _make_chunk_transform(mode):
+    pack_fmt = f"<{CHUNK_SAMPLES}h"
+    if mode == "webcam":
         if MIC_GAIN == 1.0:
-            conn.sendall(raw_bytes)
-            continue
+            return lambda raw: raw
 
-        samples = struct.unpack(fmt, raw_bytes)
-        scaled = [max(-32768, min(32767, int(s * MIC_GAIN))) for s in samples]
-        conn.sendall(struct.pack(fmt, *scaled))
+        def _webcam(raw):
+            samples = struct.unpack(pack_fmt, raw)
+            scaled = [max(-32768, min(32767, int(s * MIC_GAIN))) for s in samples]
+            return struct.pack(pack_fmt, *scaled)
 
+        return _webcam
 
-def _stream_respeaker(proc, conn, stop_event=None):
-    raw_bytes_per_chunk = CHUNK_SAMPLES * 4  # 2 ch * 2 bytes (S16_LE)
-    unpack_fmt = f"<{CHUNK_SAMPLES * 2}h"
-    pack_fmt = f"<{CHUNK_SAMPLES}h"
-    chunks_seen = 0
+    if mode == "respeaker":
+        unpack_fmt = f"<{CHUNK_SAMPLES * 2}h"
 
-    while not (stop_event and stop_event.is_set()):
-        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
-        if len(raw_bytes) < raw_bytes_per_chunk:
-            log.warning("arecord stream ended early (rc=%s)", proc.poll())
-            break
+        def _respeaker(raw):
+            samples = struct.unpack(unpack_fmt, raw)[RESPEAKER_CHANNEL::2]
+            if MIC_GAIN != 1.0:
+                samples = [max(-32768, min(32767, int(s * MIC_GAIN))) for s in samples]
+            return struct.pack(pack_fmt, *samples)
 
-        chunks_seen += 1
-        if chunks_seen <= SKIP_INITIAL_CHUNKS:
-            continue
+        return _respeaker
 
-        channel_samples = struct.unpack(unpack_fmt, raw_bytes)[RESPEAKER_CHANNEL::2]
-        if MIC_GAIN != 1.0:
-            channel_samples = [
-                max(-32768, min(32767, int(s * MIC_GAIN))) for s in channel_samples
-            ]
-        conn.sendall(struct.pack(pack_fmt, *channel_samples))
-
-
-def _stream_i2s(proc, conn, stop_event=None):
-    raw_bytes_per_chunk = CHUNK_SAMPLES * 8  # 2 ch * 4 bytes (S32_LE)
     unpack_fmt = f"<{CHUNK_SAMPLES * 2}i"
-    pack_fmt = f"<{CHUNK_SAMPLES}h"
-
     prev_raw = 0.0
     prev_filtered = 0.0
-    chunks_seen = 0
 
-    while not (stop_event and stop_event.is_set()):
-        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
-        if len(raw_bytes) < raw_bytes_per_chunk:
-            log.warning("arecord stream ended early (rc=%s)", proc.poll())
-            break
-
-        raw_samples = struct.unpack(unpack_fmt, raw_bytes)
+    def _i2s(raw):
+        nonlocal prev_raw, prev_filtered
         pcm_samples = []
-
-        for raw_val in raw_samples[0::2]:
+        for raw_val in struct.unpack(unpack_fmt, raw)[0::2]:
             sample = raw_val / 65536.0
             filtered = sample - prev_raw + 0.995 * prev_filtered
             prev_raw = sample
             prev_filtered = filtered
-
             amplified = int(filtered * MIC_GAIN)
             if amplified > 32767:
                 amplified = 32767
             elif amplified < -32768:
                 amplified = -32768
             pcm_samples.append(amplified)
+        return struct.pack(pack_fmt, *pcm_samples)
 
+    return _i2s
+
+
+def _stream_pcm(proc, conn, raw_bytes_per_chunk, transform, stop_event=None):
+    chunks_seen = 0
+    while not (stop_event and stop_event.is_set()):
+        raw_bytes = read_exact(proc.stdout, raw_bytes_per_chunk)
+        if len(raw_bytes) < raw_bytes_per_chunk:
+            rc = proc.poll()
+            log.warning("arecord stream ended early (rc=%s)", rc)
+            return False
+
+        payload = transform(raw_bytes)
         chunks_seen += 1
         if chunks_seen <= SKIP_INITIAL_CHUNKS:
             continue
-
-        conn.sendall(struct.pack(pack_fmt, *pcm_samples))
+        conn.sendall(payload)
+    return True
 
 
 def stream_to_client(
@@ -268,54 +274,22 @@ def stream_to_client(
     stop_event=None,
     on_proc_started=None,
 ):
-    if MODE == "respeaker":
-        cmd = [
-            "arecord",
-            "-D",
-            device,
-            "-f",
-            "S16_LE",
-            "-r",
-            str(SAMPLE_RATE),
-            "-c",
-            "2",
-            "-t",
-            "raw",
-            "-q",
-        ]
-        bufsize = CHUNK_SAMPLES * 4
-    elif MODE == "webcam":
-        cmd = [
-            "arecord",
-            "-D",
-            device,
-            "-f",
-            "S16_LE",
-            "-r",
-            str(SAMPLE_RATE),
-            "-c",
-            "1",
-            "-t",
-            "raw",
-            "-q",
-        ]
-        bufsize = CHUNK_SAMPLES * 2
-    else:
-        cmd = [
-            "arecord",
-            "-D",
-            device,
-            "-f",
-            "S32_LE",
-            "-r",
-            str(SAMPLE_RATE),
-            "-c",
-            "2",
-            "-t",
-            "raw",
-            "-q",
-        ]
-        bufsize = CHUNK_SAMPLES * 8
+    alsa_format, channels, frame_bytes = _MODE_CONFIG[MODE]
+    bufsize = CHUNK_SAMPLES * frame_bytes
+    cmd = [
+        "arecord",
+        "-D",
+        device,
+        "-f",
+        alsa_format,
+        "-r",
+        str(SAMPLE_RATE),
+        "-c",
+        str(channels),
+        "-t",
+        "raw",
+        "-q",
+    ]
 
     log.info(
         "Client %s (%s) connected; starting %s capture on %s",
@@ -331,13 +305,15 @@ def stream_to_client(
     if on_proc_started is not None:
         on_proc_started(proc)
 
+    arecord_ok = True
     try:
-        if MODE == "respeaker":
-            _stream_respeaker(proc, conn, stop_event=stop_event)
-        elif MODE == "webcam":
-            _stream_webcam(proc, conn, stop_event=stop_event)
-        else:
-            _stream_i2s(proc, conn, stop_event=stop_event)
+        arecord_ok = _stream_pcm(
+            proc,
+            conn,
+            bufsize,
+            _make_chunk_transform(MODE),
+            stop_event=stop_event,
+        )
     except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError) as exc:
         log.info("Client %s (%s) disconnected (%s)", addr, role, exc)
     finally:
@@ -352,6 +328,7 @@ def stream_to_client(
         except OSError:
             pass
         log.info("Capture stopped for %s (%s)", addr, role)
+    return arecord_ok
 
 
 def _serve_standby(standby_srv, coordinator, shutdown_event):
@@ -361,8 +338,11 @@ def _serve_standby(standby_srv, coordinator, shutdown_event):
             conn, addr = standby_srv.accept()
         except socket.timeout:
             continue
-        except OSError:
-            break
+        except OSError as exc:
+            if shutdown_event.is_set():
+                break
+            log.warning("Standby audio accept error: %s", exc)
+            continue
 
         stop_event = coordinator.try_acquire_standby(conn)
         if stop_event is None:
@@ -374,8 +354,8 @@ def _serve_standby(standby_srv, coordinator, shutdown_event):
             continue
 
         try:
-            active_device = detect_device()
-            stream_to_client(
+            active_device = get_device()
+            ok = stream_to_client(
                 conn,
                 addr,
                 active_device,
@@ -383,12 +363,14 @@ def _serve_standby(standby_srv, coordinator, shutdown_event):
                 stop_event=stop_event,
                 on_proc_started=coordinator.register_standby_proc,
             )
+            if not ok and not stop_event.is_set():
+                invalidate_device()
         finally:
             coordinator.release_standby()
 
 
 def main():
-    device = detect_device()
+    device = get_device(refresh=True)
     log.info(
         "Listening on %s:%d (active) and %s:%d (standby) (mode=%s, device=%s, rate=%d Hz, gain=%.1f%s)",
         BIND_HOST,
@@ -411,7 +393,7 @@ def main():
         far_distance_cm=int(os.environ.get("PRESENCE_FAR_CM", "220")),
     ).start()
     PresenceHandler.sensor = presence_sensor
-    presence_server = ThreadingHTTPServer((BIND_HOST, PRESENCE_PORT), PresenceHandler)
+    presence_server = PresenceHTTPServer((BIND_HOST, PRESENCE_PORT), PresenceHandler)
     presence_thread = threading.Thread(
         target=presence_server.serve_forever,
         name="presence-http",
@@ -427,6 +409,7 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, PORT))
     srv.listen(1)
+    srv.settimeout(0.5)
 
     standby_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     standby_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -443,31 +426,39 @@ def main():
 
     def _handle_sigterm(signum, frame):
         shutdown_event.set()
-        coordinator.preempt_standby()
-        srv.close()
-        standby_srv.close()
-        presence_server.shutdown()
-        presence_sensor.stop()
-        sys.exit(0)
+        raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
         while not shutdown_event.is_set():
-            conn, addr = srv.accept()
+            try:
+                conn, addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                if shutdown_event.is_set():
+                    break
+                log.warning("Active audio accept error: %s", exc)
+                continue
             coordinator.acquire_priority()
             try:
-                active_device = detect_device()
-                stream_to_client(conn, addr, active_device, role="active")
+                active_device = get_device()
+                ok = stream_to_client(conn, addr, active_device, role="active")
+                if not ok:
+                    invalidate_device()
             finally:
                 coordinator.release_priority()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
     finally:
         shutdown_event.set()
         coordinator.preempt_standby()
-        srv.close()
-        standby_srv.close()
+        for sock in (srv, standby_srv):
+            try:
+                sock.close()
+            except OSError:
+                pass
         presence_server.shutdown()
         presence_server.server_close()
         presence_sensor.stop()

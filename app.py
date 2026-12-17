@@ -24,6 +24,7 @@ def main():
         audio_host=os.environ.get("AUDIO_HOST", "pi-audio"),
         audio_port=int(os.environ.get("AUDIO_PORT", "50005")),
         presence_port=int(os.environ.get("PRESENCE_PORT", "50006")),
+        auth_token=os.environ.get("PEPPER_BRIDGE_TOKEN", ""),
     )
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGINT, interrupt)

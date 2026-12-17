@@ -6,14 +6,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python -m pip install --no-cache-dir \
-    cactus-compute \
-    onnxruntime \
-    numpy \
-    websockets
+    cactus-compute==4.3.1 \
+    onnxruntime==1.32.0 \
+    numpy==2.5.5 \
+    websockets==17.4
 
+ARG SILERO_VAD_TAG=v5.1.2
+ARG SILERO_VAD_SHA256=2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f
 RUN mkdir -p /app/models && \
-    curl -fsSL https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx \
-    -o /app/models/silero_vad.onnx
+    curl -fsSL "https://raw.githubusercontent.com/snakers4/silero-vad/${SILERO_VAD_TAG}/src/silero_vad/data/silero_vad.onnx" \
+    -o /app/models/silero_vad.onnx && \
+    echo "${SILERO_VAD_SHA256}  /app/models/silero_vad.onnx" | sha256sum -c -
 
 WORKDIR /app
 COPY . /app/pi_kiosk

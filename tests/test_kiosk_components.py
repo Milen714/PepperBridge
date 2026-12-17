@@ -1,9 +1,14 @@
+import asyncio
 import importlib.util
+import json
 import os
+import socket
 import sys
 import threading
+import time
 import types
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -12,12 +17,13 @@ from bridge.server import PepperBridge
 from pepper.activity import ActivityCoordinator
 from pepper.capabilities.animation import AnimationCapability
 from pepper.capabilities.speech import SpeechCapability
+from pi_kiosk.main import PiKioskRunner
 from pi_kiosk.transcriber import WhistleTranscriber, clean_transcript
-from pi_kiosk.vad import FRAME_SAMPLES, SpeechSegmenter
+from pi_kiosk.vad import FRAME_BYTES, FRAME_SAMPLES, SpeechSegmenter
 from pi_kiosk.zone_tracker import ZoneTracker
 
 
-def _load_presence_sensor_class():
+def _load_pi_audio_modules():
     # Stub aio_ld2410 so unit tests run anywhere without serial dependencies.
     fake_models = types.ModuleType("aio_ld2410.models")
 
@@ -44,13 +50,25 @@ def _load_presence_sensor_class():
     sys.modules.setdefault("aio_ld2410", fake_pkg)
     sys.modules.setdefault("aio_ld2410.models", fake_models)
 
-    path = os.path.join(
-        os.path.dirname(__file__), "..", "pi_audio", "presence_sensor.py"
+    pi_audio_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "pi_audio")
     )
-    spec = importlib.util.spec_from_file_location("pi_audio_presence_sensor", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.PresenceSensor, FakeTargetStatus
+    ps_path = os.path.join(pi_audio_dir, "presence_sensor.py")
+    ps_spec = importlib.util.spec_from_file_location("presence_sensor", ps_path)
+    ps_mod = importlib.util.module_from_spec(ps_spec)
+    sys.modules["presence_sensor"] = ps_mod
+    ps_spec.loader.exec_module(ps_mod)
+
+    srv_path = os.path.join(pi_audio_dir, "server.py")
+    srv_spec = importlib.util.spec_from_file_location("pi_audio_server", srv_path)
+    srv_mod = importlib.util.module_from_spec(srv_spec)
+    srv_spec.loader.exec_module(srv_mod)
+    return ps_mod, srv_mod, FakeTargetStatus
+
+
+def _load_presence_sensor_class():
+    ps_mod, _, FakeTargetStatus = _load_pi_audio_modules()
+    return ps_mod.PresenceSensor, FakeTargetStatus
 
 
 class KioskComponentsTests(unittest.TestCase):
@@ -105,32 +123,50 @@ class KioskComponentsTests(unittest.TestCase):
             near_dwell_sec=2.0,
             action_cooldown_sec=10.0,
             absent_reset_sec=5.0,
+            trigger_retry_sec=3.0,
         )
         # Enter far at t=0 -> no immediate trigger
         self.assertIsNone(
             tracker.update({"available": True, "zone": "far", "distance_cm": 190}, now=0.0)
         )
-        # Still dwelling at t=1.6 -> greets passerby
+        # Still dwelling at t=1.6 -> greets passerby, but stage waits for backend confirmation
         trig1 = tracker.update(
             {"available": True, "zone": "far", "distance_cm": 185}, now=1.6
         )
         self.assertIsNotNone(trig1)
         self.assertEqual(trig1.tool, "greet_visitor")
+        self.assertEqual(tracker.stage, "idle")
+        # Local retry cooldown prevents spamming before backend confirms
+        self.assertIsNone(
+            tracker.update({"available": True, "zone": "far", "distance_cm": 185}, now=2.0)
+        )
+        # If backend never confirmed, retries after trigger_retry_sec
+        retry = tracker.update(
+            {"available": True, "zone": "far", "distance_cm": 185}, now=4.7
+        )
+        self.assertIsNotNone(retry)
+        self.assertEqual(retry.tool, "greet_visitor")
+        # Backend confirms action_applied -> stage advances to greeted and starts 10s cooldown
+        tracker.record_action("greet_visitor", now=4.8)
         self.assertEqual(tracker.stage, "greeted")
 
-        # Move to near at t=5.0 (still within 10s cooldown) -> suppressed until cooldown passes
+        # Move to near at t=5.0 (within 10s cooldown), jitter near<->close without resetting dwell
         self.assertIsNone(
             tracker.update({"available": True, "zone": "near", "distance_cm": 115}, now=5.0)
         )
         self.assertIsNone(
-            tracker.update({"available": True, "zone": "near", "distance_cm": 115}, now=8.0)
+            tracker.update({"available": True, "zone": "close", "distance_cm": 75}, now=8.0)
         )
-        # At t=12.0 (cooldown passed and dwell >= 2s) -> introduce_pepper
+        self.assertIsNone(
+            tracker.update({"available": True, "zone": "near", "distance_cm": 85}, now=14.0)
+        )
+        # At t=15.0 (cooldown passed and combined near/close dwell >= 2s) -> introduce_pepper
         trig2 = tracker.update(
-            {"available": True, "zone": "near", "distance_cm": 115}, now=12.0
+            {"available": True, "zone": "close", "distance_cm": 78}, now=15.0
         )
         self.assertIsNotNone(trig2)
         self.assertEqual(trig2.tool, "introduce_pepper")
+        tracker.record_action("introduce_pepper", now=15.1)
         self.assertEqual(tracker.stage, "invited")
 
         # Leave for >= 5s -> resets to idle
@@ -142,6 +178,245 @@ class KioskComponentsTests(unittest.TestCase):
             tracker.update({"available": True, "zone": "absent", "distance_cm": None}, now=25.5)
         )
         self.assertEqual(tracker.stage, "idle")
+
+    def test_zone_tracker_near_close_jitter_and_unavailable_reset(self):
+        tracker = ZoneTracker(near_dwell_sec=2.0, absent_reset_sec=5.0)
+        self.assertIsNone(
+            tracker.update({"available": True, "zone": "near", "distance_cm": 82}, now=10.0)
+        )
+        self.assertIsNone(
+            tracker.update({"available": True, "zone": "close", "distance_cm": 78}, now=11.0)
+        )
+        self.assertIsNone(
+            tracker.update({"available": True, "zone": "near", "distance_cm": 81}, now=11.8)
+        )
+        trig = tracker.update({"available": True, "zone": "close", "distance_cm": 79}, now=12.1)
+        self.assertIsNotNone(trig)
+        self.assertEqual(trig.tool, "introduce_pepper")
+        tracker.record_action("introduce_pepper", now=12.1)
+        self.assertEqual(tracker.stage, "invited")
+
+        # Radar disconnects -> stage resets after absent_reset_sec
+        self.assertIsNone(tracker.update({"available": False}, now=20.0))
+        self.assertEqual(tracker.stage, "invited")
+        self.assertIsNone(tracker.update({"available": False}, now=25.1))
+        self.assertEqual(tracker.stage, "idle")
+
+    def test_presence_sensor_starts_absent_at_t0_and_reconnects_on_stall(self):
+        ps_mod, _, _ = _load_pi_audio_modules()
+        sensor = ps_mod.PresenceSensor(read_timeout_sec=0.05, reconnect_delay_sec=0.02)
+        with mock.patch.object(ps_mod.time, "monotonic", return_value=0.0):
+            snap = sensor.snapshot()
+        self.assertFalse(snap["present"])
+        self.assertFalse(snap["available"])
+        self.assertEqual(snap["zone"], "absent")
+
+        connect_count = 0
+        reconnected = threading.Event()
+
+        class StallingLD2410:
+            def __init__(self, port, baud_rate=9600):
+                pass
+
+            async def __aenter__(self):
+                nonlocal connect_count
+                connect_count += 1
+                if connect_count >= 2:
+                    reconnected.set()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get_reports(self):
+                await asyncio.sleep(10.0)
+                if False:
+                    yield None
+
+        with mock.patch.object(ps_mod, "LD2410", StallingLD2410):
+            sensor.start()
+            try:
+                self.assertTrue(reconnected.wait(timeout=2.0))
+            finally:
+                t0 = time.monotonic()
+                sensor.stop()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertFalse(sensor._thread.is_alive())
+
+    def test_capture_coordinator_preempts_standby_and_caches_device(self):
+        _, srv_mod, _ = _load_pi_audio_modules()
+        coord = srv_mod.CaptureCoordinator()
+
+        class FakeConn:
+            def __init__(self):
+                self.shutdown_called = False
+
+            def shutdown(self, how):
+                self.shutdown_called = True
+
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+
+        conn = FakeConn()
+        proc = FakeProc()
+        stop_event = coord.try_acquire_standby(conn)
+        self.assertIsNotNone(stop_event)
+        coord.register_standby_proc(proc)
+        # Second standby rejected while first holds lock
+        self.assertIsNone(coord.try_acquire_standby(FakeConn()))
+
+        acquired = threading.Event()
+
+        def take_priority():
+            coord.acquire_priority()
+            acquired.set()
+
+        t = threading.Thread(target=take_priority, daemon=True)
+        t.start()
+        self.assertTrue(stop_event.wait(1.0))
+        self.assertTrue(proc.terminated)
+        self.assertTrue(conn.shutdown_called)
+        self.assertFalse(acquired.is_set())
+        coord.release_standby()
+        self.assertTrue(acquired.wait(1.0))
+        # Standby rejected while priority holds lock
+        self.assertIsNone(coord.try_acquire_standby(FakeConn()))
+        coord.release_priority()
+        self.assertIsNotNone(coord.try_acquire_standby(FakeConn()))
+        coord.release_standby()
+
+        # Device caching & invalidation
+        srv_mod.invalidate_device()
+        with mock.patch.object(srv_mod, "detect_device", side_effect=["plughw:1,0", "plughw:2,0"]) as m:
+            self.assertEqual(srv_mod.get_device(), "plughw:1,0")
+            self.assertEqual(srv_mod.get_device(), "plughw:1,0")
+            self.assertEqual(m.call_count, 1)
+            srv_mod.invalidate_device()
+            self.assertEqual(srv_mod.get_device(), "plughw:2,0")
+            self.assertEqual(m.call_count, 2)
+
+    def test_pi_kiosk_runner_mode_mute_drain_and_keepalive(self):
+        ps_mod, srv_mod, _ = _load_pi_audio_modules()
+
+        class CountingSegmenter:
+            def __init__(self):
+                self.reset_count = 0
+                self.fed_frames = []
+
+            def reset(self):
+                self.reset_count += 1
+
+            def feed_pcm16(self, frame):
+                self.fed_frames.append(frame)
+                if len(self.fed_frames) == 1:
+                    return np.zeros(FRAME_SAMPLES, dtype=np.float32)
+                return None
+
+        transcribe_started = threading.Event()
+        release_transcribe = threading.Event()
+
+        class SlowTranscriber:
+            def transcribe(self, audio):
+                transcribe_started.set()
+                release_transcribe.wait(2.0)
+                return "Hello Pepper"
+
+        sent_messages = []
+
+        class FakeWs:
+            async def send(self, raw):
+                sent_messages.append(json.loads(raw))
+
+        seg = CountingSegmenter()
+        runner = PiKioskRunner(
+            zone_tracker=ZoneTracker(),
+            segmenter=seg,
+            transcriber=SlowTranscriber(),
+        )
+        runner._ws = FakeWs()
+
+        async def run_scenario():
+            # Mode & playback_state message handling
+            await runner._handle_backend_message(json.dumps({"type": "set_mode", "mode": "standby"}))
+            self.assertEqual(runner.mode, "standby")
+            await runner._handle_backend_message(json.dumps({"type": "playback_state", "speaking": True}))
+            self.assertTrue(runner.pepper_speaking)
+            await runner._handle_backend_message(json.dumps({"type": "playback_state", "speaking": False}))
+            self.assertFalse(runner.pepper_speaking)
+            self.assertGreater(runner.mute_until, time.monotonic())
+            await runner._handle_backend_message(json.dumps({"type": "action_applied", "tool": "greet_visitor"}))
+            self.assertEqual(runner.zone_tracker.stage, "greeted")
+
+            # Start a tiny TCP server feeding frames to verify continuous draining
+            frames_written = 0
+
+            async def handle_audio(reader, writer):
+                nonlocal frames_written
+                try:
+                    # 1st frame triggers utterance; next 5 frames arrive during slow transcription
+                    for idx in range(6):
+                        writer.write(bytes([idx + 1]) * FRAME_BYTES)
+                        await writer.drain()
+                        frames_written += 1
+                        if idx == 0:
+                            await asyncio.to_thread(transcribe_started.wait, 2.0)
+                        await asyncio.sleep(0.01)
+                    # Wait briefly while absent to verify reset() is not spammed per frame
+                    runner.zone_tracker.zone = "absent"
+                    for _ in range(4):
+                        writer.write(b"\x00" * FRAME_BYTES)
+                        await writer.drain()
+                        await asyncio.sleep(0.01)
+                    release_transcribe.set()
+                    await asyncio.sleep(0.05)
+                finally:
+                    runner.request_stop()
+                    writer.close()
+
+            server = await asyncio.start_server(handle_audio, "127.0.0.1", 0)
+            runner.audio_host = "127.0.0.1"
+            runner.standby_audio_port = server.sockets[0].getsockname()[1]
+            runner.mute_until = 0.0
+            runner.zone_tracker.zone = "near"
+            seg.reset_count = 0
+
+            async with server:
+                await runner._audio_loop()
+
+            # All 6 frames were drained while transcribing, and ONLY frame 1 reached VAD
+            self.assertEqual(frames_written, 6)
+            self.assertEqual(len(seg.fed_frames), 1)
+            # reset() called once on stream connect + once in finally (NOT once per muted chunk!)
+            self.assertLessEqual(seg.reset_count, 3)
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(sent_messages[0]["transcript"], "Hello Pepper")
+
+        asyncio.run(run_scenario())
+
+        # Persistent HTTP/1.1 keep-alive /presence polling
+        sensor = ps_mod.PresenceSensor()
+        srv_mod.PresenceHandler.sensor = sensor
+        httpd = srv_mod.PresenceHTTPServer(("127.0.0.1", 0), srv_mod.PresenceHandler)
+        self.assertTrue(httpd.daemon_threads)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            runner.audio_host = "127.0.0.1"
+            runner.presence_port = httpd.server_address[1]
+            s1 = runner._fetch_presence()
+            conn1 = runner._presence_conn
+            s2 = runner._fetch_presence()
+            self.assertIs(runner._presence_conn, conn1)
+            self.assertFalse(s1["available"])
+            self.assertEqual(s1, s2)
+        finally:
+            runner._close_presence_conn()
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_speech_segmenter_emits_utterance_after_silence(self):
         probs = iter([0.1, 0.1, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1])

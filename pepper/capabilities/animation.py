@@ -1,5 +1,4 @@
 import logging
-import random
 import threading
 import time
 
@@ -93,7 +92,7 @@ class AnimationCapability(object):
             if operation["cancel"].is_set():
                 log.info("Pepper animation cancelled: %s", operation["animation"])
             else:
-                self._indices[operation["action"]] = operation["index"] + 1
+                self.mark_variant_completed(operation["action"], operation["index"])
                 log.info("Pepper animation completed: %s", operation["animation"])
         except Exception:
             if operation["cancel"].is_set():
@@ -105,9 +104,6 @@ class AnimationCapability(object):
                 if self._operation is operation:
                     self._operation = None
             self.coordinator.release(operation["token"])
-
-    def execute_random(self):
-        return self.execute(random.choice(list(self.animations.keys())))
 
     def test_all(self):
         with self._lock:

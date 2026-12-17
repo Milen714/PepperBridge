@@ -14,7 +14,6 @@ SERVICE_NAMES = {
     "animated_speech": "ALAnimatedSpeech",
     "speaking_movement": "ALSpeakingMovement",
     "awareness": "ALBasicAwareness",
-    "tablet": "ALTabletService",
     "audio": "ALAudioDevice",
     "memory": "ALMemory",
     "animation_player": "ALAnimationPlayer",
@@ -138,9 +137,9 @@ class PepperServices(object):
             )
             for key in self.REQUIRED:
                 self._connect(key, deadline, required=True)
-            optional = ("tablet", "behavior_manager")
+            optional = ("behavior_manager", "audio")
             if self.leds_enabled:
-                optional += ("leds", "audio")
+                optional += ("leds",)
             for key in optional:
                 self._connect(key, deadline, required=False)
             self._call_timeout_ms()

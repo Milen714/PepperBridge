@@ -16,7 +16,6 @@ PEPPER_IP = "192.168.1.122"
 
 pepper = PepperController(PEPPER_IP)
 
-# pepper.open_tablet_webpage("http://192.168.1.246:5173/")
 # pepper.test_animation_list()
 try:
     pepper.execute_animation("macarena")

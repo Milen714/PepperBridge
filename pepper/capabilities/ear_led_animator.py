@@ -21,7 +21,7 @@ class EarLedAnimator(object):
         self.leds = leds
 
         self._state = "idle"
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._stop = threading.Event()
         self._close_lock = threading.Lock()
         self._closed = False
@@ -51,11 +51,12 @@ class EarLedAnimator(object):
                 "Unknown LED state: {}".format(state)
             )
 
-        with self._lock:
+        with self._cond:
             self._state = state
+            self._cond.notify_all()
 
     def get_state(self):
-        with self._lock:
+        with self._cond:
             return self._state
 
     def _animate(self):
@@ -67,6 +68,7 @@ class EarLedAnimator(object):
             return
         previous_state = None
         step = 0
+        error_backoff = 0.0
 
         while not self._stop.is_set():
             state = self.get_state()
@@ -137,10 +139,18 @@ class EarLedAnimator(object):
 
                     step += 1
 
-            except Exception:
-                log.exception("Ear LED animation failed")
+                error_backoff = 0.0
 
-            # Event.wait lets shutdown interrupt the delay.
+            except Exception:
+                if self._stop.is_set():
+                    return
+                log.exception("Ear LED animation failed")
+                error_backoff = 0.5 if error_backoff == 0.0 else min(error_backoff * 2.0, 5.0)
+                with self._cond:
+                    if not self._stop.is_set():
+                        self._cond.wait(error_backoff)
+                continue
+
             if state == "listening":
                 delay = 0.06
             elif state == "thinking":
@@ -148,16 +158,21 @@ class EarLedAnimator(object):
             elif state == "speaking":
                 delay = 0.30
             else:
-                delay = 0.10
+                delay = None
 
-            self._stop.wait(delay)
+            with self._cond:
+                if self._stop.is_set() or self._state != state:
+                    continue
+                self._cond.wait(delay)
 
     def close(self, connected=True):
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
-        self._stop.set()
+        with self._cond:
+            self._stop.set()
+            self._cond.notify_all()
         if not connected:
             return
         self._thread.join(1.0)

@@ -21,6 +21,7 @@ class PresenceSensor:
         close_distance_cm=80,
         near_distance_cm=150,
         far_distance_cm=220,
+        read_timeout_sec=3.0,
     ):
         self.port = port
         self.max_distance_cm = int(max_distance_cm)
@@ -29,10 +30,11 @@ class PresenceSensor:
         self.close_distance_cm = int(close_distance_cm)
         self.near_distance_cm = int(near_distance_cm)
         self.far_distance_cm = int(far_distance_cm)
+        self.read_timeout_sec = float(read_timeout_sec)
 
-        self._last_seen_time = 0.0
-        self._last_zone_seen_time = 0.0
-        self._last_report_time = 0.0
+        self._last_seen_time = float("-inf")
+        self._last_zone_seen_time = float("-inf")
+        self._last_report_time = float("-inf")
         self._distance_cm = None
         self._moving_distance_cm = None
         self._stationary_distance_cm = None
@@ -41,6 +43,8 @@ class PresenceSensor:
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = None
+        self._loop = None
+        self._task = None
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -56,6 +60,14 @@ class PresenceSensor:
 
     def stop(self):
         self._stop_event.set()
+        with self._state_lock:
+            loop = self._loop
+            task = self._task
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=3.0)
 
@@ -67,20 +79,6 @@ class PresenceSensor:
         if distance_cm <= self.near_distance_cm:
             return "near"
         return "far"
-
-    @property
-    def is_present(self):
-        with self._state_lock:
-            present = time.monotonic() - self._last_seen_time <= self.hold_time_sec
-            log.info(f"[RADAR INFO] Is person present: {present}")
-            return present
-
-    @property
-    def available(self):
-        with self._state_lock:
-            is_available = time.monotonic() - self._last_report_time <= 3.0
-            log.info(f"[RADAR INFO] Is available: {is_available}")
-            return is_available
 
     def snapshot(self):
         now = time.monotonic()
@@ -150,27 +148,57 @@ class PresenceSensor:
         asyncio.run(self._read_serial())
 
     async def _read_serial(self):
-        while not self._stop_event.is_set():
-            try:
-                async with LD2410(self.port, baud_rate=9600) as device:
-                    log.info("LD2410 connected on %s", self.port)
-                    async for report in device.get_reports():
+        with self._state_lock:
+            self._loop = asyncio.get_running_loop()
+            self._task = asyncio.current_task()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    async with LD2410(self.port, baud_rate=9600) as device:
+                        log.info("LD2410 connected on %s", self.port)
+                        reports = device.get_reports().__aiter__()
+                        while not self._stop_event.is_set():
+                            try:
+                                report = await asyncio.wait_for(
+                                    reports.__anext__(),
+                                    timeout=self.read_timeout_sec,
+                                )
+                            except StopAsyncIteration:
+                                log.warning("LD2410 report stream ended; reconnecting")
+                                break
+                            except asyncio.TimeoutError:
+                                if self._stop_event.is_set():
+                                    return
+                                raise TimeoutError(
+                                    f"No LD2410 report received in {self.read_timeout_sec:.1f}s"
+                                )
+                            basic = report.basic
+                            if basic is None:
+                                continue
+                            self.update_from_basic(
+                                target_status=basic.target_status,
+                                detection_distance=basic.detection_distance,
+                                moving_distance=getattr(basic, "moving_distance", None),
+                                stationary_distance=getattr(basic, "stationary_distance", None),
+                            )
+                except asyncio.CancelledError:
+                    if self._stop_event.is_set():
+                        return
+                    raise
+                except Exception:
+                    if self._stop_event.is_set():
+                        return
+                    log.exception(
+                        "LD2410 read failed; retrying in %.1f seconds",
+                        self.reconnect_delay_sec,
+                    )
+                    try:
+                        await asyncio.sleep(self.reconnect_delay_sec)
+                    except asyncio.CancelledError:
                         if self._stop_event.is_set():
                             return
-                        basic = report.basic
-                        if basic is None:
-                            continue
-                        self.update_from_basic(
-                            target_status=basic.target_status,
-                            detection_distance=basic.detection_distance,
-                            moving_distance=getattr(basic, "moving_distance", None),
-                            stationary_distance=getattr(basic, "stationary_distance", None),
-                        )
-            except Exception:
-                if self._stop_event.is_set():
-                    return
-                log.exception(
-                    "LD2410 read failed; retrying in %.1f seconds",
-                    self.reconnect_delay_sec,
-                )
-                await asyncio.sleep(self.reconnect_delay_sec)
+                        raise
+        finally:
+            with self._state_lock:
+                self._loop = None
+                self._task = None

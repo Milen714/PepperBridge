@@ -5,7 +5,6 @@ import threading
 from assets.pepper_animations import ANIMATIONS
 from pepper.activity import ActivityCoordinator
 from pepper.capabilities.animation import AnimationCapability
-from pepper.capabilities.audio import AudioCapability
 from pepper.capabilities.awareness import AwarenessCapability
 from pepper.capabilities.leds import LedCapability
 from pepper.capabilities.presence import PresenceCapability
@@ -45,26 +44,18 @@ class PepperController(object):
         self.activities = ActivityCoordinator()
         self.awareness = AwarenessCapability(self.services.get("awareness"))
         self.leds = LedCapability(self.services.get("leds"))
-        self.audio = AudioCapability(
-            self.services.get("audio"), self.services.get("motion"),
-            self.services.get("tts"), self.leds, self.activities
-        )
         self.speech = SpeechCapability(
             self.services.get("motion"), self.services.get("posture"),
             self.services.get("tts"), self.services.get("animated_speech"),
             self.services.get("speaking_movement"), self.awareness,
-            self.services.get("audio"), self.activities
+            self.services.get("audio"), self.activities,
+            behavior_manager=self.services.get("behavior_manager"),
+            leds=self.leds,
         )
         self.animation = AnimationCapability(
             self.services.get("animation_player"), self.activities,
             self.services.get("behavior_manager")
         )
-
-    def start_looking_at_user(self):
-        return self.awareness.start_looking_at_user()
-
-    def stop_looking_at_user(self):
-        return self.awareness.stop_looking_at_user()
 
     def speak(self, text="Hello! Nice to meet you.", audio_buffer=None,
               wait_for_completion=False):
@@ -82,44 +73,17 @@ class PepperController(object):
             ),
         )
 
-    def play_raw_audio_buffer(self, raw_bytes):
-        return self.speech.play_raw_audio_buffer(raw_bytes)
-
-    def open_tablet_webpage(self, url):
-        tablet = self.services.get("tablet")
-        if tablet is None:
-            raise RuntimeError("NAOqi service ALTabletService is unavailable")
-        return tablet.showWebview(url)
-
     def is_person_present(self, max_distance=2.0):
         return self.presence.is_person_present(max_distance)
 
     def set_led_state(self, state):
         return self.leds.set_state(state)
 
-    def start_audio_stream(self, sample_rate, channels, audio_format):
-        return self.audio.start_stream(sample_rate, channels, audio_format)
-
-    def write_audio(self, pcm_bytes):
-        return self.audio.write(pcm_bytes)
-
-    def finish_audio_stream(self):
-        return self.audio.finish_stream()
-
-    def stop_audio_stream(self):
-        return self.audio.stop_stream()
-
     def execute_animation(self, action):
         return self.animation.execute(action)
 
-    def execute_random_animation(self):
-        return self.animation.execute_random()
-
     def test_animation_list(self):
         return self.animation.test_all()
-
-    def stop(self):
-        return self.close()
 
     def check_connection(self):
         self.services.check_connection()
@@ -140,7 +104,6 @@ class PepperController(object):
         self.awareness.close(connected=False)
         self.leds.close(connected=False)
         self.services.close()
-        self.audio.close(connected=False)
 
     def close(self):
         if not self._begin_close():
@@ -148,7 +111,6 @@ class PepperController(object):
         self.services.begin_shutdown()
         self.activities.close()
         try:
-            self.audio.close()
             self.animation.close()
             self.speech.close()
             self.awareness.close()

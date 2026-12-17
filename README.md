@@ -25,19 +25,19 @@ docker compose up
 |-- app.py
 |-- bridge/
 |   |-- __init__.py
+|   |-- pepper_connection.py      # NAOqi reconnect and health monitor
 |   |-- server.py                 # TCP server and command dispatcher
 |   `-- protocol.py               # Shared J/P/F wire framing
 |-- clients/
 |   |-- __init__.py
-|   `-- esp32.py                  # ESP32 microphone and radar client
+|   `-- pi_audio.py               # Pi microphone and LD2410 HTTP client
 |-- pepper/
 |   |-- __init__.py
 |   |-- activity.py               # Shared motion/audio activity coordinator
 |   |-- controller.py             # Pepper facade and lifecycle
-|   |-- services.py               # Central ALProxy creation
+|   |-- services.py               # Central NAOqi session & proxy creation
 |   `-- capabilities/
 |       |-- __init__.py
-|       |-- audio.py
 |       |-- animation.py
 |       |-- speech.py
 |       |-- leds.py
@@ -47,18 +47,22 @@ docker compose up
 |-- assets/
 |   |-- __init__.py
 |   `-- pepper_animations.py       # Installed behavior paths
-|-- experiments/
-|   |-- explore.py
-|   |-- localize.py
-|   `-- relocalize.py
 |-- utils/
 |   |-- run_pepper.py               # Manual robot script
+|   |-- dance_test.py               # Manual animation catalog runner
 |   |-- PepperServiceMenu.bat
 |   |-- micTest.bat
 |   `-- QICLI.md
 |-- pi_audio/
 |   |-- Dockerfile
-|   `-- server.py
+|   |-- presence_sensor.py        # LD2410 UART presence reader
+|   `-- server.py                 # Active/standby ALSA TCP + presence HTTP
+|-- pi_kiosk/
+|   |-- Dockerfile
+|   |-- main.py                   # Lobby standby WS + VAD/STT daemon
+|   |-- transcriber.py
+|   |-- vad.py
+|   `-- zone_tracker.py
 |-- docker/
 |   |-- entrypoint.sh
 |   `-- extract_sdk.py
@@ -73,10 +77,8 @@ docker compose up
 
 The active server is `bridge.server.PepperBridge`, started by `app.py`.
 `bridge.protocol` stays compatible with Python 2.7 and Python 3 so it can be
-shared with the backend. The localization and map exploration scripts in
-`experiments/` are separate robot experiments and are not included in the
-bridge image. The diagnostic scripts under `utils/` are also excluded from
-the runtime image.
+shared with the backend. The diagnostic scripts under `utils/` are excluded
+from the runtime image.
 
 ## Build and run
 
@@ -101,8 +103,8 @@ serves presence status to the bridge on `PRESENCE_PORT` (default 50006).
 Compose maps `PRESENCE_DEVICE` (default `/dev/ttyAMA0`) into the container.
 `PRESENCE_MAX_DISTANCE_CM` and `PRESENCE_HOLD_TIME_SEC` tune detection range
 and the short hold period used to avoid presence flicker.
-To align defaults, `AUDIO_INPUT` now falls back to `webcam`, matching the
-checked-in example; set it to `i2s` for the INMP441 input. `AUDIO_DEVICE` and
+`AUDIO_INPUT` defaults to `respeaker` (ReSpeaker XVF3800), matching `.env.example`;
+set it to `webcam` for a USB mic or `i2s` for INMP441. `AUDIO_DEVICE` and
 `MIC_GAIN` remain configurable through `.env`.
 
 The bundled NAOqi SDK is Linux amd64. On ARM hosts, Compose runs the privileged
@@ -114,11 +116,15 @@ sudo docker run --privileged --rm tonistiigi/binfmt --install amd64
 sudo docker run --rm --platform linux/amd64 debian:bookworm-slim /bin/echo amd64-ok
 ```
 
-The bridge binds to `BRIDGE_HOST` and `BRIDGE_PORT` (defaults
-`0.0.0.0:9999`). Compose publishes the same configured port. Pepper address and
-port use `PEPPER_IP` and `PEPPER_PORT`. The bridge connects to the Pi audio and
-presence service through `AUDIO_HOST`, `AUDIO_PORT`, and `PRESENCE_PORT`. Set
-`PEPPER_LEDS_ENABLED=false` for a virtual robot without LED hardware.
+The bridge binds inside the container to `BRIDGE_HOST` and `BRIDGE_PORT`
+(defaults `0.0.0.0:9999`), while Compose publishes port 9999 on
+`BRIDGE_BIND_HOST` (default `127.0.0.1`; set to your Tailscale IP if the backend
+runs on another machine). Set `PEPPER_BRIDGE_TOKEN` to require a shared secret
+`{"command": "auth", "token": "..."}` handshake on connect, and set a non-empty
+`KIOSK_PI_TOKEN` for `pi-kiosk`. Pepper address and port use `PEPPER_IP` and
+`PEPPER_PORT`. The bridge connects to the Pi audio and presence service through
+`AUDIO_HOST`, `AUDIO_PORT`, and `PRESENCE_PORT`. Set `PEPPER_LEDS_ENABLED=false`
+for a virtual robot without LED hardware.
 
 `PRESENCE_SOURCE` must be `ld2410` or `pepper`. The default `ld2410` reads the
 Pi-attached sensor; `pepper` uses PeoplePerception values from `ALMemory`.
@@ -144,13 +150,12 @@ a JSON reply with `status: warning` and `code: pepper_unavailable`. The backend
 can keep its socket open and use it after Pepper reconnects. An interrupted
 playback request ends with the warning.
 
-Speech (including its optional PCM buffer), standalone buffered playback,
-incremental PCM playback, and gestures use one activity coordinator. Only one
-such activity may run at a time; speech and its paired PCM buffer are allowed
-to run together as one operation, preserving the existing behavior. Awareness,
-presence lookup, and LED updates may run independently. The bridge reader stays
-available while gestures and speech tasks run. Animation variants advance only
-after the NAOqi task completes successfully.
+Speech (including its optional PCM buffer), concurrent animated audio, and
+gestures use one activity coordinator. Only one such activity may run at a time;
+speech and its paired PCM buffer are allowed to run together as one operation.
+Awareness, presence lookup, and LED updates may run independently. The bridge
+reader stays available while gestures and speech tasks run. Animation variants
+advance only after the NAOqi task completes successfully.
 
 SIGINT, SIGTERM, and server shutdown stop active NAOqi tasks where available,
 stop awareness and worker threads, close sockets, release audio state, stop LED

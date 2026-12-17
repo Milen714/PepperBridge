@@ -6,6 +6,11 @@ from pepper.services import PepperConnectionError, is_connection_error
 
 log = logging.getLogger(__name__)
 
+try:
+    _TEXT_TYPE = unicode
+except NameError:
+    _TEXT_TYPE = str
+
 
 class SpeechCapability(object):
     """Run animated speech, optionally paired with its existing PCM buffer."""
@@ -15,7 +20,8 @@ class SpeechCapability(object):
     CHUNK_BYTES = 4000 * BYTES_PER_FRAME
 
     def __init__(self, motion, posture, tts, animated_speech,
-                 speaking_movement, awareness, audio, coordinator):
+                 speaking_movement, awareness, audio, coordinator,
+                 behavior_manager=None, leds=None):
         self.motion = motion
         self.posture = posture
         self.tts = tts
@@ -24,12 +30,17 @@ class SpeechCapability(object):
         self.awareness = awareness
         self.audio = audio
         self.coordinator = coordinator
+        self.behavior_manager = behavior_manager
+        self.leds = leds
         self._lock = threading.Lock()
         self._operation = None
         self._closed = False
+        self._close_event = threading.Event()
 
     def speak(self, text="Hello! Nice to meet you.", audio_buffer=None,
               wait_for_completion=False):
+        if audio_buffer and self.audio is None:
+            raise RuntimeError("ALAudioDevice unavailable")
         activity = "animated speech with PCM" if audio_buffer else "animated speech"
         operation = self._begin(activity)
         task_id = None
@@ -42,11 +53,13 @@ class SpeechCapability(object):
             self.awareness.start_looking_at_user()
             awareness_started = True
             self._raise_if_cancelled(operation)
-            self.tts.setVolume(0.0)
+            self.tts.setVolume(0.0 if audio_buffer else 1.0)
             self.animated_speech.setBodyLanguageMode(2)
             self.speaking_movement.setEnabled(True)
-            if not isinstance(text, unicode):
+            if isinstance(text, bytes):
                 text = text.decode("utf-8")
+            elif not isinstance(text, _TEXT_TYPE):
+                text = _TEXT_TYPE(text)
             task_id = self.animated_speech.pCall("say", text.encode("utf-8"))
             if not task_id:
                 task_id = None
@@ -78,19 +91,29 @@ class SpeechCapability(object):
         except Exception:
             log.exception("Failed to stop awareness after speech error")
 
-    def play_raw_audio_buffer(self, raw_bytes):
-        if not raw_bytes:
-            return
-        operation = self._begin("buffered PCM playback")
-        try:
-            self._submit_buffer(operation, raw_bytes)
-            self._start_monitor(operation)
-        except Exception as exc:
-            log.exception("Failed to play PCM through Pepper")
-            if not is_connection_error(exc):
-                self._wait_for_pcm_drain(operation)
-            self._finish(operation)
-            raise
+    def _stop_animation(self, animation_path, reason):
+        if self.behavior_manager is not None:
+            try:
+                self.behavior_manager.stopBehavior(animation_path)
+                log.info("Stopped Pepper animation %s (%s)", animation_path, reason)
+            except Exception:
+                log.exception("Could not stop Pepper animation %s", animation_path)
+        else:
+            log.warning(
+                "ALBehaviorManager is unavailable; cannot stop animation %s",
+                animation_path,
+            )
+
+    @staticmethod
+    def _join_worker(worker, label):
+        if (
+            worker is not None
+            and worker is not threading.current_thread()
+            and worker.is_alive()
+        ):
+            worker.join(1.0)
+            if worker.is_alive():
+                log.warning("%s did not stop cleanly", label)
 
     def play_animated_audio(
         self,
@@ -103,10 +126,14 @@ class SpeechCapability(object):
         """Play a movement animation concurrently with raw PCM audio (no ALAnimatedSpeech)."""
         if not audio_buffer:
             raise ValueError("Animated audio playback requires non-empty PCM bytes")
+        if self.audio is None:
+            raise RuntimeError("ALAudioDevice unavailable")
         operation = self._begin("animated audio")
         anim_done = threading.Event()
         operation["anim_done"] = anim_done
+        operation["animation_path"] = animation_path
         operation["on_animation_complete"] = on_animation_complete
+        awareness_started = False
 
         def _run_animation():
             try:
@@ -127,10 +154,12 @@ class SpeechCapability(object):
             self.motion.wakeUp()
             self._raise_if_cancelled(operation)
             self.awareness.start_looking_at_user()
+            awareness_started = True
             self._raise_if_cancelled(operation)
             anim_worker = threading.Thread(target=_run_animation)
             anim_worker.daemon = True
-            operation["anim_worker"] = anim_worker
+            with self._lock:
+                operation["anim_worker"] = anim_worker
             anim_worker.start()
             self._submit_buffer(operation, audio_buffer)
             self._start_monitor(operation)
@@ -140,8 +169,17 @@ class SpeechCapability(object):
                     raise operation["error"]
         except Exception as exc:
             log.exception("Pepper animated audio failed")
-            if not is_connection_error(exc) and not operation["cancel"].is_set():
+            was_cancelled = operation["cancel"].is_set()
+            operation["cancel"].set()
+            if not is_connection_error(exc) and not was_cancelled:
+                anim_worker = operation.get("anim_worker")
+                if anim_worker is not None:
+                    if not anim_done.is_set():
+                        self._stop_animation(animation_path, "animated audio failed")
+                    self._join_worker(anim_worker, "Animation worker")
                 self._wait_for_pcm_drain(operation)
+                if awareness_started:
+                    self._stop_awareness_after_error()
             self._finish(operation)
             raise
 
@@ -156,6 +194,9 @@ class SpeechCapability(object):
                 "name": name,
                 "token": token,
                 "task_id": None,
+                "animation_path": None,
+                "anim_worker": None,
+                "anim_done": None,
                 "audio_deadline": 0.0,
                 "cancel": threading.Event(),
                 "done": threading.Event(),
@@ -167,12 +208,14 @@ class SpeechCapability(object):
             return operation
 
     def _send_raw_audio(self, operation, raw_bytes):
+        if self.audio is None:
+            raise RuntimeError("ALAudioDevice unavailable")
         log.info("Submitting raw PCM buffer to Pepper (%s bytes)", len(raw_bytes))
         for offset in range(0, len(raw_bytes), self.CHUNK_BYTES):
             self._raise_if_cancelled(operation)
             byte_chunk = raw_bytes[offset:offset + self.CHUNK_BYTES]
             frames = len(byte_chunk) // self.BYTES_PER_FRAME
-            self.audio.sendRemoteBufferToOutput(int(frames), str(byte_chunk))
+            self.audio.sendRemoteBufferToOutput(int(frames), bytes(byte_chunk))
             chunk_duration = float(frames) / self.SAMPLE_RATE
             operation["audio_deadline"] = (
                 max(time.time(), operation["audio_deadline"]) + chunk_duration
@@ -190,8 +233,8 @@ class SpeechCapability(object):
 
     def _wait_for_pcm_drain(self, operation):
         remaining = operation["audio_deadline"] - time.time()
-        if remaining > 0 and not operation["cancel"].is_set():
-            operation["cancel"].wait(remaining)
+        if remaining > 0 and not self._close_event.is_set():
+            self._close_event.wait(remaining)
 
     def _start_monitor(self, operation):
         worker = threading.Thread(target=self._watch, args=(operation,))
@@ -250,6 +293,12 @@ class SpeechCapability(object):
             operation["finished"] = True
             if self._operation is operation:
                 self._operation = None
+            reset_leds = self.leds is not None and not self._closed
+        if reset_leds:
+            try:
+                self.leds.set_state("idle")
+            except Exception:
+                log.exception("Failed to reset LEDs to idle after speech")
         self.coordinator.release(operation["token"])
         operation["done"].set()
 
@@ -258,6 +307,7 @@ class SpeechCapability(object):
             if self._closed:
                 return
             self._closed = True
+            self._close_event.set()
             operation = self._operation
             if operation is None:
                 return
@@ -265,11 +315,15 @@ class SpeechCapability(object):
                 operation["error"] = PepperConnectionError("Pepper disconnected during speech")
             operation["cancel"].set()
             task_id = operation["task_id"]
+            animation_path = operation.get("animation_path")
+            anim_done = operation.get("anim_done")
+            anim_worker = operation.get("anim_worker")
             worker = operation["worker"]
         if connected and task_id is not None:
             self._stop_task(task_id, "bridge shutdown")
-        if connected and worker is not None and worker.is_alive():
-            worker.join(1.0)
-            if worker.is_alive():
-                log.warning("Speech worker did not stop before shutdown")
+        if connected and animation_path is not None and (anim_done is None or not anim_done.is_set()):
+            self._stop_animation(animation_path, "bridge shutdown")
+        if connected:
+            self._join_worker(anim_worker, "Animation worker")
+            self._join_worker(worker, "Speech worker")
         self._finish(operation)

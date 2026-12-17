@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import logging
 import os
 import signal
 import time
-import urllib.request
 
 import websockets
 
@@ -24,7 +24,14 @@ log = logging.getLogger("pi-kiosk")
 
 
 class PiKioskRunner:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        zone_tracker: ZoneTracker | None = None,
+        vad: SileroOnnxVad | None = None,
+        segmenter: SpeechSegmenter | None = None,
+        transcriber: WhistleTranscriber | None = None,
+    ) -> None:
         self.backend_ws_url = os.environ.get(
             "BACKEND_KIOSK_WS_URL",
             "ws://host.docker.internal:8080/kiosk/pi",
@@ -44,22 +51,26 @@ class PiKioskRunner:
             os.environ.get("KIOSK_PLAYBACK_TAIL_MUTE_SEC", "0.6")
         )
 
-        self.zone_tracker = ZoneTracker(
+        self.zone_tracker = zone_tracker or ZoneTracker(
             far_dwell_sec=float(os.environ.get("KIOSK_FAR_DWELL_SEC", "1.5")),
             near_dwell_sec=float(os.environ.get("KIOSK_NEAR_DWELL_SEC", "2.0")),
             action_cooldown_sec=float(os.environ.get("KIOSK_ACTION_COOLDOWN_SEC", "12.0")),
             absent_reset_sec=float(os.environ.get("KIOSK_ABSENT_RESET_SEC", "5.0")),
         )
-        self.vad = SileroOnnxVad(self.vad_model_path)
-        self.segmenter = SpeechSegmenter(
-            self.vad.speech_probability,
-            reset_scorer=self.vad.reset,
-            speech_threshold=float(os.environ.get("KIOSK_VAD_THRESHOLD", "0.55")),
-            min_speech_ms=float(os.environ.get("KIOSK_MIN_SPEECH_MS", "300")),
-            min_silence_ms=float(os.environ.get("KIOSK_MIN_SILENCE_MS", "650")),
-            max_speech_ms=float(os.environ.get("KIOSK_MAX_SPEECH_MS", "8000")),
-        )
-        self.transcriber = WhistleTranscriber(language=self.stt_language)
+        if segmenter is not None:
+            self.vad = vad
+            self.segmenter = segmenter
+        else:
+            self.vad = vad or SileroOnnxVad(self.vad_model_path)
+            self.segmenter = SpeechSegmenter(
+                self.vad.speech_probability,
+                reset_scorer=self.vad.reset,
+                speech_threshold=float(os.environ.get("KIOSK_VAD_THRESHOLD", "0.55")),
+                min_speech_ms=float(os.environ.get("KIOSK_MIN_SPEECH_MS", "300")),
+                min_silence_ms=float(os.environ.get("KIOSK_MIN_SILENCE_MS", "650")),
+                max_speech_ms=float(os.environ.get("KIOSK_MAX_SPEECH_MS", "8000")),
+            )
+        self.transcriber = transcriber or WhistleTranscriber(language=self.stt_language)
 
         self.mode = "paused"
         self.pepper_speaking = False
@@ -67,6 +78,7 @@ class PiKioskRunner:
         self._stop_event = asyncio.Event()
         self._ws = None
         self._ws_send_lock = asyncio.Lock()
+        self._presence_conn: http.client.HTTPConnection | None = None
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -79,9 +91,38 @@ class PiKioskRunner:
             if self._ws is ws:
                 await ws.send(json.dumps(payload))
 
+    def _close_presence_conn(self) -> None:
+        conn = self._presence_conn
+        self._presence_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _fetch_presence(self) -> dict:
-        with urllib.request.urlopen(self.presence_url, timeout=1.5) as response:
-            return json.loads(response.read().decode("utf-8"))
+        last_exc: Exception | None = None
+        for _ in range(2):
+            conn = self._presence_conn
+            if conn is None:
+                conn = http.client.HTTPConnection(
+                    self.audio_host, self.presence_port, timeout=1.5
+                )
+                self._presence_conn = conn
+            try:
+                conn.request("GET", "/presence", headers={"Connection": "keep-alive"})
+                response = conn.getresponse()
+                body = response.read()
+                if response.status != 200:
+                    raise RuntimeError(f"Presence HTTP {response.status}")
+                if response.will_close:
+                    self._close_presence_conn()
+                return json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                last_exc = exc
+                self._close_presence_conn()
+        assert last_exc is not None
+        raise last_exc
 
     async def _backend_ws_loop(self) -> None:
         backoff = 1.0
@@ -221,6 +262,33 @@ class PiKioskRunner:
 
             await asyncio.sleep(0.25)
 
+    async def _transcribe_and_send(self, utterance) -> None:
+        try:
+            transcript = await asyncio.to_thread(
+                self.transcriber.transcribe,
+                utterance,
+            )
+            if (
+                not transcript
+                or self.mode != "standby"
+                or self.pepper_speaking
+                or time.monotonic() < self.mute_until
+            ):
+                return
+            await self._send_json(
+                {
+                    "type": "speech",
+                    "transcript": transcript,
+                    "zone": self.zone_tracker.zone,
+                    "distance_cm": self.zone_tracker.distance_cm,
+                    "stage": self.zone_tracker.stage,
+                }
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Standby transcription failed")
+
     async def _audio_loop(self) -> None:
         while not self._stop_event.is_set():
             if self._ws is None or self.mode != "standby":
@@ -229,6 +297,7 @@ class PiKioskRunner:
 
             reader = None
             writer = None
+            transcribe_task: asyncio.Task | None = None
             try:
                 reader, writer = await asyncio.open_connection(
                     self.audio_host, self.standby_audio_port
@@ -239,6 +308,7 @@ class PiKioskRunner:
                     self.standby_audio_port,
                 )
                 self.segmenter.reset()
+                was_muted = True
 
                 while (
                     not self._stop_event.is_set()
@@ -253,34 +323,29 @@ class PiKioskRunner:
                     except asyncio.TimeoutError:
                         continue
 
-                    now = time.monotonic()
-                    if (
-                        self.pepper_speaking
-                        or now < self.mute_until
+                    transcribing = transcribe_task is not None and not transcribe_task.done()
+                    muted = (
+                        transcribing
+                        or self.pepper_speaking
+                        or time.monotonic() < self.mute_until
                         or self.zone_tracker.zone == "absent"
-                    ):
-                        self.segmenter.reset()
+                    )
+                    if muted:
+                        if not was_muted:
+                            self.segmenter.reset()
+                            was_muted = True
                         continue
+                    was_muted = False
 
                     utterance = self.segmenter.feed_pcm16(frame)
                     if utterance is None:
                         continue
 
-                    transcript = await asyncio.to_thread(
-                        self.transcriber.transcribe,
-                        utterance,
-                    )
-                    if not transcript or self.mode != "standby" or self.pepper_speaking:
-                        continue
-
-                    await self._send_json(
-                        {
-                            "type": "speech",
-                            "transcript": transcript,
-                            "zone": self.zone_tracker.zone,
-                            "distance_cm": self.zone_tracker.distance_cm,
-                            "stage": self.zone_tracker.stage,
-                        }
+                    # Keep draining TCP chunks while Whistle runs in a worker thread.
+                    was_muted = True
+                    transcribe_task = asyncio.create_task(
+                        self._transcribe_and_send(utterance),
+                        name="standby-transcribe",
                     )
             except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
                 log.info("Standby audio stream closed (%s); waiting before retry", exc)
@@ -291,6 +356,12 @@ class PiKioskRunner:
                 log.exception("Unhandled error in standby audio loop")
                 await asyncio.sleep(1.0)
             finally:
+                if transcribe_task is not None and not transcribe_task.done():
+                    transcribe_task.cancel()
+                    try:
+                        await transcribe_task
+                    except asyncio.CancelledError:
+                        pass
                 self.segmenter.reset()
                 if writer is not None:
                     writer.close()
@@ -318,6 +389,7 @@ class PiKioskRunner:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            self._close_presence_conn()
 
 
 def main() -> None:

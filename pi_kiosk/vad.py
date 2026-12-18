@@ -56,7 +56,7 @@ class SpeechSegmenter:
         reset_scorer: Callable[[], None] | None = None,
         speech_threshold: float = 0.5,
         min_speech_ms: float = 300.0,
-        min_silence_ms: float = 650.0,
+        min_silence_ms: float = 1100.0,
         max_speech_ms: float = 8000.0,
         pre_roll_frames: int = 8,
     ) -> None:

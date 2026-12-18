@@ -67,7 +67,7 @@ class PiKioskRunner:
                 reset_scorer=self.vad.reset,
                 speech_threshold=float(os.environ.get("KIOSK_VAD_THRESHOLD", "0.55")),
                 min_speech_ms=float(os.environ.get("KIOSK_MIN_SPEECH_MS", "300")),
-                min_silence_ms=float(os.environ.get("KIOSK_MIN_SILENCE_MS", "650")),
+                min_silence_ms=float(os.environ.get("KIOSK_MIN_SILENCE_MS", "1100")),
                 max_speech_ms=float(os.environ.get("KIOSK_MAX_SPEECH_MS", "8000")),
             )
         self.transcriber = transcriber or WhistleTranscriber(language=self.stt_language)
